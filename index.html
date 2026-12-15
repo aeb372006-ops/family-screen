@@ -1,0 +1,223 @@
+<!doctype html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="robots" content="noindex, nofollow">
+<title>Семейный экран</title>
+<style>
+html,body{margin:0;height:100%;background:#fff;overflow:hidden}
+#app{position:fixed;left:0;top:0;width:100%;height:100%;border:0;background:#fff}
+#cam{position:fixed;right:0;bottom:0;width:4px;height:4px;opacity:.01;pointer-events:none}
+#dot{position:fixed;right:12px;bottom:12px;width:30px;height:30px;border-radius:50%;border:2px solid rgba(255,255,255,.8);
+  background:#9aa1ac;opacity:.55;z-index:5;padding:0;-webkit-tap-highlight-color:transparent}
+#dot.on{background:#2fa35a}#dot.wait{background:#e8a317}#dot.err{background:#d23c3c}#dot.off{background:#9aa1ac}
+#set{position:fixed;left:0;top:0;right:0;bottom:0;background:rgba(0,0,0,.55);display:flex;align-items:center;justify-content:center;z-index:10}
+#set[hidden]{display:none}
+.box{background:#fff;color:#181a1f;border-radius:24px;padding:18px 20px;width:92vw;max-width:620px;max-height:92vh;overflow:auto;
+  font:600 17px/1.35 -apple-system,"Helvetica Neue",Arial,sans-serif;-webkit-overflow-scrolling:touch}
+.box h2{margin:0 0 6px;font-size:24px}
+.hint{color:#696d76;font-size:15px;font-weight:600;margin:6px 0 10px}
+#pv{width:100%;max-height:38vh;border-radius:16px;background:#111;transform:scaleX(-1);object-fit:cover;display:block}
+#live{margin:8px 0 4px;font-size:20px;font-weight:800;min-height:28px}
+.row{display:flex;align-items:center;gap:8px;padding:8px 0;border-top:1px solid #e3dfd8}
+.row .n{flex:1}.row .c{color:#696d76;font-size:14px;margin-left:6px}
+button.b{border:2px solid #e3dfd8;background:#fff;border-radius:999px;padding:8px 14px;min-height:44px;font:800 15px -apple-system,Arial,sans-serif;color:#181a1f}
+button.p{background:#181a1f;color:#fff;border-color:#181a1f}
+#msg{position:fixed;left:50%;top:40%;transform:translate(-50%,-50%);font:800 22px -apple-system,Arial,sans-serif;color:#181a1f;text-align:center;max-width:80vw}
+</style>
+</head>
+<body>
+<iframe id="app" title="Семейный экран" hidden></iframe>
+<div id="msg" hidden></div>
+<video id="cam" playsinline muted autoplay></video>
+<button id="dot" class="wait" type="button" aria-label="Камера"></button>
+<div id="set" hidden><div class="box">
+  <h2>Камера и лица</h2>
+  <div class="hint">Лица распознаются только на этом iPad. Снимки никуда не отправляются и не сохраняются, в памяти iPad остаётся только числовой «отпечаток» лица.</div>
+  <video id="pv" playsinline muted autoplay></video>
+  <div id="live"></div>
+  <div class="hint" id="st"></div>
+  <div id="list"></div>
+  <div class="row"><span class="n"></span><button class="b p" type="button" id="close">Готово</button></div>
+</div></div>
+<script type="module">
+import * as faceapi from './vendor/face-api.esm.js';
+
+const LS = { url: 'fsUrl', faces: 'fsFaces', kids: 'fsKids' };
+const THR = 0.48, MARGIN = 0.06, MIN_FACE = 0.16, MAX_SAMPLES = 24, COOLDOWN = 25000;
+const $ = (s) => document.querySelector(s);
+const app = $('#app'), cam = $('#cam'), pv = $('#pv'), dot = $('#dot');
+
+/* адрес экрана: приходит один раз в ссылке #u=<идентификатор развертывания> и хранится только на этом iPad */
+(() => {
+  const m = location.hash.match(/[#&]u=([A-Za-z0-9_-]{20,200})/);
+  if (m) {
+    localStorage.setItem(LS.url, 'https://script.google.com/macros/s/' + m[1] + '/exec');
+    history.replaceState(null, '', location.pathname);
+  }
+})();
+const appUrl = localStorage.getItem(LS.url);
+if (appUrl) { app.src = appUrl; app.hidden = false; }
+else { $('#msg').textContent = 'Откройте ссылку для настройки, которую прислал Claude.'; $('#msg').hidden = false; }
+
+/* связь с экраном внутри */
+let inner = null, innerOrigin = null, helloAt = 0;
+let kids = []; try { kids = JSON.parse(localStorage.getItem(LS.kids) || '[]'); } catch (e) {}
+let faces = {}; try { faces = JSON.parse(localStorage.getItem(LS.faces) || '{}'); } catch (e) {}
+addEventListener('message', (e) => {
+  if (!/^https:\/\/[a-z0-9-]+\.googleusercontent\.com$/.test(e.origin)) return;
+  const d = e.data;
+  if (!d || d.fs !== 'hello') return;
+  inner = e.source; innerOrigin = e.origin; helloAt = Date.now();
+  if (Array.isArray(d.kids)) {
+    kids = d.kids.filter((k) => k && typeof k.id === 'string').map((k) => ({ id: String(k.id).slice(0, 20), name: String(k.name || k.id).slice(0, 40) }));
+    localStorage.setItem(LS.kids, JSON.stringify(kids));
+    if (!$('#set').hidden) drawList();
+  }
+  status();
+});
+function openKid(id) { if (!inner) return; try { inner.postMessage({ fs: 'kid', id }, innerOrigin); } catch (e) {} }
+const kidName = (id) => (kids.find((k) => k.id === id) || { name: id }).name;
+
+/* камера */
+let stream = null, camErr = '', ready = false, loadErr = '';
+const night = () => { const d = new Date(), m = d.getHours() * 60 + d.getMinutes(); return m >= 22 * 60 || m < 6 * 60 + 30; };
+async function startCam() {
+  if (stream && stream.getVideoTracks().some((t) => t.readyState === 'live')) return true;
+  try {
+    stream = await navigator.mediaDevices.getUserMedia({ video: { facingMode: 'user', width: { ideal: 640 }, height: { ideal: 480 } }, audio: false });
+    cam.srcObject = stream; await cam.play().catch(() => {});
+    if (!$('#set').hidden) { pv.srcObject = stream; pv.play().catch(() => {}); }
+    camErr = ''; return true;
+  } catch (e) { camErr = (e && e.name) || 'ошибка'; stream = null; return false; }
+}
+function stopCam() { if (stream) stream.getTracks().forEach((t) => t.stop()); stream = null; cam.srcObject = null; pv.srcObject = null; }
+
+async function loadModels() {
+  try {
+    await faceapi.tf.setBackend('webgl').catch(() => {});
+    await faceapi.tf.ready();
+    await faceapi.nets.tinyFaceDetector.loadFromUri('./models');
+    await faceapi.nets.faceLandmark68TinyNet.loadFromUri('./models');
+    await faceapi.nets.faceRecognitionNet.loadFromUri('./models');
+    ready = true;
+  } catch (e) { loadErr = String((e && e.message) || e).slice(0, 120); }
+  status();
+}
+const detOpts = new faceapi.TinyFaceDetectorOptions({ inputSize: 224, scoreThreshold: 0.5 });
+async function bigFace(video) {
+  if (!ready || !video.videoWidth) return null;
+  const all = await faceapi.detectAllFaces(video, detOpts).withFaceLandmarks(true).withFaceDescriptors();
+  if (!all.length) return null;
+  all.sort((a, b) => b.detection.box.width - a.detection.box.width);
+  const f = all[0];
+  if (f.detection.box.width < MIN_FACE * video.videoWidth) return null;
+  return f;
+}
+function match(desc) {
+  let best = null, bd = 9, second = 9;
+  for (const [id, arr] of Object.entries(faces)) {
+    let d = 9;
+    for (const s of arr) { const x = faceapi.euclideanDistance(desc, s); if (x < d) d = x; }
+    if (d < bd) { second = bd; bd = d; best = id; } else if (d < second) second = d;
+  }
+  return { id: best && bd < THR && second - bd > MARGIN ? best : null, best, d: bd };
+}
+
+/* распознавание */
+let streak = { id: null, n: 0 }, lastSent = {}, lastFaceAt = 0, busy = false, capturing = null;
+async function loop() {
+  let wait = 700;
+  try {
+    if (document.hidden) { stopCam(); wait = 2000; }
+    else if (night() && $('#set').hidden) { stopCam(); wait = 60000; }
+    else if (ready && await startCam() && !busy) {
+      busy = true;
+      const f = await bigFace(cam);
+      busy = false;
+      if (capturing) { await capture(f); wait = 400; }
+      else if (f) {
+        lastFaceAt = Date.now();
+        const r = match(f.descriptor);
+        if (!$('#set').hidden) $('#live').textContent = r.id ? 'Вижу: ' + kidName(r.id) : (r.best ? 'Не уверен (' + kidName(r.best) + '?)' : 'Лицо есть, но никто не запомнен');
+        else if (r.id) {
+          streak = streak.id === r.id ? { id: r.id, n: streak.n + 1 } : { id: r.id, n: 1 };
+          if (streak.n >= 2 && Date.now() - (lastSent[r.id] || 0) > COOLDOWN) { lastSent[r.id] = Date.now(); openKid(r.id); }
+        } else streak = { id: null, n: 0 };
+      } else {
+        if (!$('#set').hidden) $('#live').textContent = 'Лица не видно';
+        if (Date.now() - lastFaceAt > 4000) { streak = { id: null, n: 0 }; lastSent = {}; }
+        if (Date.now() - lastFaceAt > 60000) wait = 1500;
+      }
+    }
+  } catch (e) { busy = false; }
+  status();
+  setTimeout(loop, wait);
+}
+
+/* запоминание лица */
+async function capture(f) {
+  const c = capturing;
+  if (Date.now() > c.until) { finishCapture(); return; }
+  if (!f) { $('#live').textContent = kidName(c.id) + ', смотри на экран поближе'; return; }
+  c.got.push(Array.from(f.descriptor));
+  $('#live').textContent = kidName(c.id) + ': снимок ' + c.got.length + ' из 8';
+  if (c.got.length >= 8) finishCapture();
+}
+function finishCapture() {
+  const c = capturing; capturing = null;
+  if (c.got.length >= 3) {
+    faces[c.id] = (faces[c.id] || []).concat(c.got).slice(-MAX_SAMPLES);
+    localStorage.setItem(LS.faces, JSON.stringify(faces));
+    $('#live').textContent = 'Запомнил: ' + kidName(c.id);
+  } else $('#live').textContent = 'Не получилось, лицо было плохо видно. Попробуйте ещё раз.';
+  drawList();
+}
+
+/* панель настройки: открывается долгим нажатием на кружок */
+function drawList() {
+  const list = $('#list'); list.textContent = '';
+  if (!kids.length) { list.innerHTML = '<div class="hint">Список детей появится, когда загрузится экран.</div>'; return; }
+  for (const k of kids) {
+    const row = document.createElement('div'); row.className = 'row';
+    const n = document.createElement('span'); n.className = 'n'; n.textContent = k.name;
+    const c = document.createElement('span'); c.className = 'c'; c.textContent = faces[k.id] ? 'запомнен' : 'не запомнен'; n.appendChild(c);
+    const a = document.createElement('button'); a.className = 'b p'; a.type = 'button'; a.textContent = faces[k.id] ? 'Ещё снимки' : 'Запомнить';
+    a.onclick = () => { if (!capturing) { capturing = { id: k.id, got: [], until: Date.now() + 12000 }; $('#live').textContent = k.name + ', смотри на экран'; } };
+    row.append(n, a);
+    if (faces[k.id]) {
+      const x = document.createElement('button'); x.className = 'b'; x.type = 'button'; x.textContent = 'Стереть';
+      x.onclick = () => { delete faces[k.id]; localStorage.setItem(LS.faces, JSON.stringify(faces)); drawList(); };
+      row.append(x);
+    }
+    list.append(row);
+  }
+}
+function status() {
+  let cls = 'wait', txt = '';
+  if (!appUrl) { cls = 'err'; txt = 'Не задан адрес экрана.'; }
+  else if (loadErr) { cls = 'err'; txt = 'Не загрузилось распознавание: ' + loadErr; }
+  else if (camErr) { cls = 'err'; txt = camErr === 'NotAllowedError' ? 'Нет разрешения на камеру. В Safari: «аА» → «Настройки веб-сайта» → Камера → Разрешить, затем обновите страницу.' : 'Камера не включилась: ' + camErr; }
+  else if (!ready) { txt = 'Загружаю распознавание…'; }
+  else if (!helloAt) { txt = 'Экран внутри ещё не ответил. Если так останется, Safari не пускает вход в Google внутри этой страницы.'; }
+  else if (night() && $('#set').hidden) { cls = 'off'; txt = 'Ночью камера выключена (22:00–6:30).'; }
+  else if (!Object.keys(faces).length) { txt = 'Пока никто не запомнен.'; }
+  else { cls = 'on'; txt = 'Распознавание работает.'; }
+  dot.className = cls; $('#st').textContent = txt;
+}
+let holdT = null;
+dot.addEventListener('touchstart', (e) => { e.preventDefault(); holdT = setTimeout(openSet, 1200); }, { passive: false });
+dot.addEventListener('touchend', () => clearTimeout(holdT));
+dot.addEventListener('mousedown', () => { holdT = setTimeout(openSet, 1200); });
+dot.addEventListener('mouseup', () => clearTimeout(holdT));
+function openSet() { $('#set').hidden = false; drawList(); status(); startCam().then(() => { if (stream) { pv.srcObject = stream; pv.play().catch(() => {}); } }); }
+$('#close').onclick = () => { capturing = null; $('#set').hidden = true; pv.srcObject = null; $('#live').textContent = ''; status(); };
+
+status();
+loadModels();
+loop();
+</script>
+</body>
+</html>
