@@ -239,6 +239,14 @@ dot.addEventListener('mouseup', () => clearTimeout(holdT));
 function openSet() { $('#set').hidden = false; drawList(); status(); startCam().then(() => { if (stream) { pv.srcObject = stream; pv.play().catch(() => {}); } }); }
 $('#close').onclick = () => { capturing = null; $('#set').hidden = true; pv.srcObject = null; $('#live').textContent = ''; status(); };
 
+/* обёртка сама обновляется, когда на GitHub выходит новая версия (проверка раз в 30 минут) */
+const WRAP_VER = '2';
+setInterval(() => {
+  if (capturing || !$('#set').hidden) return;
+  fetch('./version.txt', { cache: 'no-store' }).then((r) => r.ok ? r.text() : WRAP_VER)
+    .then((v) => { if (v.trim() && v.trim() !== WRAP_VER) location.reload(); }).catch(() => {});
+}, 30 * 60000);
+
 status();
 loadModels();
 loop();
