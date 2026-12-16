@@ -79,6 +79,12 @@ addEventListener('message', (e) => {
   status();
 });
 function openKid(id) { if (!inner) return; try { inner.postMessage({ fs: 'kid', id }, innerOrigin); } catch (e) {} }
+let motionSentAt = 0;
+function sendMotion() {
+  if (!inner || Date.now() - motionSentAt < 4000) return;
+  motionSentAt = Date.now();
+  try { inner.postMessage({ fs: 'motion' }, innerOrigin); } catch (e) {}
+}
 const kidName = (id) => (kids.find((k) => k.id === id) || { name: id }).name;
 
 /* камера */
@@ -126,20 +132,38 @@ function match(desc) {
   return { id: best && bd < THR && second - bd > MARGIN ? best : null, best, d: bd };
 }
 
+/* движение: сравниваем крошечные кадры 48x36, ничего не сохраняется */
+const mc = document.createElement('canvas'); mc.width = 48; mc.height = 36;
+const mctx = mc.getContext('2d', { willReadFrequently: true });
+let prevFrame = null, lastMotionAt = 0;
+function checkMotion() {
+  if (!cam.videoWidth) return false;
+  mctx.drawImage(cam, 0, 0, 48, 36);
+  const d = mctx.getImageData(0, 0, 48, 36).data, g = new Uint8Array(48 * 36);
+  for (let i = 0, j = 0; i < d.length; i += 4, j++) g[j] = (d[i] * 3 + d[i + 1] * 6 + d[i + 2]) / 10;
+  let moved = 0;
+  if (prevFrame) for (let j = 0; j < g.length; j++) if (Math.abs(g[j] - prevFrame[j]) > 22) moved++;
+  const first = !prevFrame; prevFrame = g;
+  return !first && moved > g.length * 0.02;
+}
+
 /* распознавание */
 let streak = { id: null, n: 0 }, lastSent = {}, lastFaceAt = 0, busy = false, capturing = null;
 async function loop() {
   let wait = 700;
   try {
     if (document.hidden) { stopCam(); wait = 2000; }
-    else if (night() && $('#set').hidden) { stopCam(); wait = 60000; }
-    else if (ready && await startCam() && !busy) {
+    else if (night() && $('#set').hidden) { stopCam(); prevFrame = null; wait = 60000; }
+    else if (await startCam() && !busy) {
+      if (checkMotion()) { lastMotionAt = Date.now(); sendMotion(); }
+      const look = ready && (capturing || !$('#set').hidden || Date.now() - lastMotionAt < 15000 || Date.now() - lastFaceAt < 15000);
+      if (!look) { wait = 600; throw 0; }
       busy = true;
       const f = await bigFace(cam);
       busy = false;
       if (capturing) { await capture(f); wait = 400; }
       else if (f) {
-        lastFaceAt = Date.now();
+        lastFaceAt = Date.now(); sendMotion();
         const r = match(f.descriptor);
         if (!$('#set').hidden) $('#live').textContent = r.id ? 'Вижу: ' + kidName(r.id) : (r.best ? 'Не уверен (' + kidName(r.best) + '?)' : 'Лицо есть, но никто не запомнен');
         else if (r.id) {
@@ -149,7 +173,7 @@ async function loop() {
       } else {
         if (!$('#set').hidden) $('#live').textContent = 'Лица не видно';
         if (Date.now() - lastFaceAt > 4000) { streak = { id: null, n: 0 }; lastSent = {}; }
-        if (Date.now() - lastFaceAt > 60000) wait = 1500;
+        if (Date.now() - lastFaceAt > 60000) wait = 1000;
       }
     }
   } catch (e) { busy = false; }
