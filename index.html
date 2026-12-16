@@ -69,8 +69,10 @@ let faces = {}; try { faces = JSON.parse(localStorage.getItem(LS.faces) || '{}')
 addEventListener('message', (e) => {
   if (!/^https:\/\/[a-z0-9-]+\.googleusercontent\.com$/.test(e.origin)) return;
   const d = e.data;
+  if (d && d.fs === 'open2gis' && e.source === inner) { location.href = 'dgis://'; return; }
   if (!d || d.fs !== 'hello') return;
   inner = e.source; innerOrigin = e.origin; helloAt = Date.now();
+  try { inner.postMessage({ fs: 'hi' }, innerOrigin); } catch (err) {}
   if (Array.isArray(d.kids)) {
     kids = d.kids.filter((k) => k && typeof k.id === 'string').map((k) => ({ id: String(k.id).slice(0, 20), name: String(k.name || k.id).slice(0, 40) }));
     localStorage.setItem(LS.kids, JSON.stringify(kids));
@@ -240,7 +242,7 @@ function openSet() { $('#set').hidden = false; drawList(); status(); startCam().
 $('#close').onclick = () => { capturing = null; $('#set').hidden = true; pv.srcObject = null; $('#live').textContent = ''; status(); };
 
 /* обёртка сама обновляется, когда на GitHub выходит новая версия (проверка раз в 30 минут) */
-const WRAP_VER = '2';
+const WRAP_VER = '3';
 setInterval(() => {
   if (capturing || !$('#set').hidden) return;
   fetch('./version.txt', { cache: 'no-store' }).then((r) => r.ok ? r.text() : WRAP_VER)
