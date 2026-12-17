@@ -25,6 +25,12 @@ html,body{margin:0;height:100%;background:#fff;overflow:hidden}
 .row .n{flex:1}.row .c{color:#696d76;font-size:14px;margin-left:6px}
 button.b{border:2px solid #e3dfd8;background:#fff;border-radius:999px;padding:8px 14px;min-height:44px;font:800 15px -apple-system,Arial,sans-serif;color:#181a1f}
 button.p{background:#181a1f;color:#fff;border-color:#181a1f}
+#dot b{position:absolute;right:-8px;top:-8px;min-width:18px;height:18px;border-radius:9px;background:#d23c3c;color:#fff;font:800 11px/18px -apple-system,Arial,sans-serif;padding:0 4px}
+#rv h3{margin:14px 0 4px;font-size:19px}
+.pc{display:flex;align-items:center;gap:10px;padding:8px 0;border-top:1px solid #e3dfd8;flex-wrap:wrap}
+.pc img{width:84px;height:84px;border-radius:14px;object-fit:cover;flex:none;transform:scaleX(-1);background:#111}
+.pc .w{flex:1;min-width:200px}.pc .w small{display:block;color:#696d76;font-size:13px;margin-bottom:6px}
+.pc .w button{margin:0 6px 6px 0}
 #msg{position:fixed;left:50%;top:40%;transform:translate(-50%,-50%);font:800 22px -apple-system,Arial,sans-serif;color:#181a1f;text-align:center;max-width:80vw}
 </style>
 </head>
@@ -35,18 +41,19 @@ button.p{background:#181a1f;color:#fff;border-color:#181a1f}
 <button id="dot" class="wait" type="button" aria-label="Камера"></button>
 <div id="set" hidden><div class="box">
   <h2>Камера и лица</h2>
-  <div class="hint">Лица распознаются только на этом iPad. Снимки никуда не отправляются и не сохраняются, в памяти iPad остаётся только числовой «отпечаток» лица.</div>
+  <div class="hint">Лица распознаются только на этом iPad. Снимки никуда не отправляются. Маленькие кадры тех, кого экран не узнал, лежат только на этом iPad до 7 дней, пока вы их не разберёте.</div>
   <video id="pv" playsinline muted autoplay></video>
   <div id="live"></div>
   <div class="hint" id="st"></div>
   <div id="list"></div>
+  <div id="rv"></div>
   <div class="row"><span class="n"></span><button class="b p" type="button" id="close">Готово</button></div>
 </div></div>
 <script type="module">
 import * as faceapi from './vendor/face-api.esm.js';
 
-const LS = { url: 'fsUrl', faces: 'fsFaces', kids: 'fsKids' };
-const THR = 0.48, MARGIN = 0.06, MIN_FACE = 0.16, MAX_SAMPLES = 24, COOLDOWN = 25000;
+const LS = { url: 'fsUrl', faces: 'fsFaces', kids: 'fsKids', pend: 'fsPending', skip: 'fsSkip' };
+const THR = 0.48, MARGIN = 0.06, MIN_FACE = 0.16, MAX_SAMPLES = 60, COOLDOWN = 25000;
 const $ = (s) => document.querySelector(s);
 const app = $('#app'), cam = $('#cam'), pv = $('#pv'), dot = $('#dot');
 
@@ -66,6 +73,22 @@ else { $('#msg').textContent = 'Откройте ссылку для настр�
 let inner = null, innerOrigin = null, helloAt = 0;
 let kids = []; try { kids = JSON.parse(localStorage.getItem(LS.kids) || '[]'); } catch (e) {}
 let faces = {}; try { faces = JSON.parse(localStorage.getItem(LS.faces) || '{}'); } catch (e) {}
+/* кадры на разбор: кого не узнал или узнал неуверенно. Лежат только здесь, старше 7 дней удаляются сами */
+const KEEP_MS = 7 * 86400000, MAX_PEND = 60, UNSURE = 0.42;
+let pend = []; try { pend = JSON.parse(localStorage.getItem(LS.pend) || '[]'); } catch (e) {}
+/* «Не наш»: только числовой отпечаток (без снимка), чтобы этого человека больше не собирать на разбор */
+let skip = []; try { skip = JSON.parse(localStorage.getItem(LS.skip) || '[]'); } catch (e) {}
+function savePend() {
+  pend = pend.filter((p) => Date.now() - p.t < KEEP_MS).slice(-MAX_PEND);
+  try { localStorage.setItem(LS.pend, JSON.stringify(pend)); } catch (e) { pend = pend.slice(-20); try { localStorage.setItem(LS.pend, JSON.stringify(pend)); } catch (e2) {} }
+  badge();
+}
+function badge() {
+  let b = dot.querySelector('b');
+  if (!pend.length) { if (b) b.remove(); return; }
+  if (!b) { b = document.createElement('b'); dot.append(b); }
+  b.textContent = pend.length > 99 ? '99+' : String(pend.length);
+}
 addEventListener('message', (e) => {
   if (!/^https:\/\/[a-z0-9-]+\.googleusercontent\.com$/.test(e.origin)) return;
   const d = e.data;
@@ -167,6 +190,7 @@ async function loop() {
       else if (f) {
         lastFaceAt = Date.now(); sendMotion();
         const r = match(f.descriptor);
+        if ($('#set').hidden && (!r.id || r.d > UNSURE)) collect(f, r);
         if (!$('#set').hidden) $('#live').textContent = r.id ? 'Вижу: ' + kidName(r.id) : (r.best ? 'Не уверен (' + kidName(r.best) + '?)' : 'Лицо есть, но никто не запомнен');
         else if (r.id) {
           streak = streak.id === r.id ? { id: r.id, n: streak.n + 1 } : { id: r.id, n: 1 };
@@ -174,13 +198,64 @@ async function loop() {
         } else streak = { id: null, n: 0 };
       } else {
         if (!$('#set').hidden) $('#live').textContent = 'Лица не видно';
-        if (Date.now() - lastFaceAt > 4000) { streak = { id: null, n: 0 }; lastSent = {}; }
+        if (Date.now() - lastFaceAt > 4000) { streak = { id: null, n: 0 }; lastSent = {}; encN = 0; }
         if (Date.now() - lastFaceAt > 60000) wait = 1000;
       }
     }
   } catch (e) { busy = false; }
   status();
   setTimeout(loop, wait);
+}
+
+/* сбор кадров на разбор: не чаще раза в 6 секунд и не больше 3 за один подход, похожие подряд не дублируем */
+const cc = document.createElement('canvas'); cc.width = 96; cc.height = 96;
+let collectAt = 0, encN = 0;
+function collect(f, r) {
+  if (Date.now() - collectAt < 6000 || encN >= 3) return;
+  const desc = Array.from(f.descriptor);
+  for (const p of pend) if (Date.now() - p.t < 120000 && faceapi.euclideanDistance(desc, p.d) < 0.3) return;
+  for (const q of skip) if (faceapi.euclideanDistance(desc, q) < 0.45) return;
+  const b = f.detection.box, side = Math.max(b.width, b.height) * 1.35;
+  const x = Math.max(0, b.x + b.width / 2 - side / 2), y = Math.max(0, b.y + b.height / 2 - side / 2);
+  const ctx = cc.getContext('2d'); ctx.fillStyle = '#111'; ctx.fillRect(0, 0, 96, 96);
+  ctx.drawImage(cam, x, y, Math.min(side, cam.videoWidth - x), Math.min(side, cam.videoHeight - y), 0, 0, 96, 96);
+  collectAt = Date.now(); encN++;
+  pend.push({ t: Date.now(), d: desc.map((v) => Math.round(v * 10000) / 10000), img: cc.toDataURL('image/jpeg', 0.7), g: r.best && r.d < 0.6 ? r.best : '' });
+  savePend();
+}
+function drawReview() {
+  const box = $('#rv'); box.textContent = '';
+  savePend();
+  if (!pend.length) return;
+  const h = document.createElement('h3'); h.textContent = 'Кого я не узнал (' + pend.length + ')'; box.append(h);
+  const hint = document.createElement('div'); hint.className = 'hint';
+  hint.textContent = 'Нажмите, кто это: снимок добавится к его образцам, и экран будет лучше узнавать с этого ракурса. «Не наш» удаляет кадр, и этого человека экран больше не будет предлагать. Неразобранные кадры удаляются сами через 7 дней.';
+  box.append(hint);
+  for (const p of pend.slice().reverse()) {
+    const row = document.createElement('div'); row.className = 'pc';
+    const im = document.createElement('img'); im.src = p.img; im.alt = '';
+    const w = document.createElement('div'); w.className = 'w';
+    const sm = document.createElement('small');
+    const dt = new Date(p.t);
+    sm.textContent = dt.toLocaleDateString('ru-RU', { day: 'numeric', month: 'short' }) + ', ' + dt.toLocaleTimeString('ru-RU', { hour: '2-digit', minute: '2-digit' }) + (p.g ? ' · похоже на ' + kidName(p.g) : '');
+    w.append(sm);
+    for (const k of kids) {
+      const bt = document.createElement('button'); bt.type = 'button'; bt.className = 'b' + (k.id === p.g ? ' p' : ''); bt.textContent = k.name;
+      bt.onclick = () => {
+        faces[k.id] = (faces[k.id] || []).concat([p.d]).slice(-MAX_SAMPLES);
+        localStorage.setItem(LS.faces, JSON.stringify(faces));
+        pend = pend.filter((q) => q !== p); savePend(); drawReview(); drawList();
+      };
+      w.append(bt);
+    }
+    const no = document.createElement('button'); no.type = 'button'; no.className = 'b'; no.textContent = 'Не наш';
+    no.onclick = () => { skip = skip.concat([p.d]).slice(-80); localStorage.setItem(LS.skip, JSON.stringify(skip)); pend = pend.filter((q) => q !== p); savePend(); drawReview(); };
+    w.append(no);
+    row.append(im, w); box.append(row);
+  }
+  const all = document.createElement('button'); all.type = 'button'; all.className = 'b'; all.textContent = 'Удалить все кадры';
+  all.onclick = () => { pend = []; savePend(); drawReview(); };
+  box.append(all);
 }
 
 /* запоминание лица */
@@ -238,11 +313,11 @@ dot.addEventListener('touchstart', (e) => { e.preventDefault(); holdT = setTimeo
 dot.addEventListener('touchend', () => clearTimeout(holdT));
 dot.addEventListener('mousedown', () => { holdT = setTimeout(openSet, 1200); });
 dot.addEventListener('mouseup', () => clearTimeout(holdT));
-function openSet() { $('#set').hidden = false; drawList(); status(); startCam().then(() => { if (stream) { pv.srcObject = stream; pv.play().catch(() => {}); } }); }
+function openSet() { $('#set').hidden = false; drawList(); drawReview(); status(); startCam().then(() => { if (stream) { pv.srcObject = stream; pv.play().catch(() => {}); } }); }
 $('#close').onclick = () => { capturing = null; $('#set').hidden = true; pv.srcObject = null; $('#live').textContent = ''; status(); };
 
 /* обёртка сама обновляется, когда на GitHub выходит новая версия (проверка раз в 30 минут) */
-const WRAP_VER = '3';
+const WRAP_VER = '4';
 setInterval(() => {
   if (capturing || !$('#set').hidden) return;
   fetch('./version.txt', { cache: 'no-store' }).then((r) => r.ok ? r.text() : WRAP_VER)
@@ -250,6 +325,8 @@ setInterval(() => {
 }, 30 * 60000);
 
 status();
+savePend();
+setInterval(savePend, 3600000);
 loadModels();
 loop();
 </script>
