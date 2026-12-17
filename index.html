@@ -52,7 +52,7 @@ button.p{background:#181a1f;color:#fff;border-color:#181a1f}
 <script type="module">
 import * as faceapi from './vendor/face-api.esm.js';
 
-const LS = { url: 'fsUrl', faces: 'fsFaces', kids: 'fsKids', pend: 'fsPending', skip: 'fsSkip' };
+const LS = { url: 'fsUrl', faces: 'fsFaces', kids: 'fsKids', pend: 'fsPending', skip: 'fsSkip', adults: 'fsAdults' };
 const THR = 0.48, MARGIN = 0.06, MIN_FACE = 0.16, MAX_SAMPLES = 60, COOLDOWN = 25000;
 const $ = (s) => document.querySelector(s);
 const app = $('#app'), cam = $('#cam'), pv = $('#pv'), dot = $('#dot');
@@ -72,6 +72,9 @@ else { $('#msg').textContent = 'Откройте ссылку для настр�
 /* связь с экраном внутри */
 let inner = null, innerOrigin = null, helloAt = 0;
 let kids = []; try { kids = JSON.parse(localStorage.getItem(LS.kids) || '[]'); } catch (e) {}
+let adults = []; try { adults = JSON.parse(localStorage.getItem(LS.adults) || '[]'); } catch (e) {}
+const people = () => kids.concat(adults);
+const isAdult = (id) => adults.some((a) => a.id === id);
 let faces = {}; try { faces = JSON.parse(localStorage.getItem(LS.faces) || '{}'); } catch (e) {}
 /* кадры на разбор: кого не узнал или узнал неуверенно. Лежат только здесь, старше 7 дней удаляются сами */
 const KEEP_MS = 7 * 86400000, MAX_PEND = 60, UNSURE = 0.42;
@@ -99,18 +102,22 @@ addEventListener('message', (e) => {
   if (Array.isArray(d.kids)) {
     kids = d.kids.filter((k) => k && typeof k.id === 'string').map((k) => ({ id: String(k.id).slice(0, 20), name: String(k.name || k.id).slice(0, 40) }));
     localStorage.setItem(LS.kids, JSON.stringify(kids));
+  }
+  if (Array.isArray(d.adults)) {
+    adults = d.adults.filter((k) => k && typeof k.id === 'string').map((k) => ({ id: String(k.id).slice(0, 20), name: String(k.name || k.id).slice(0, 40) }));
+    localStorage.setItem(LS.adults, JSON.stringify(adults));
     if (!$('#set').hidden) drawList();
   }
   status();
 });
-function openKid(id) { if (!inner) return; try { inner.postMessage({ fs: 'kid', id }, innerOrigin); } catch (e) {} }
+function openKid(id) { if (!inner) return; try { inner.postMessage({ fs: isAdult(id) ? 'adult' : 'kid', id }, innerOrigin); } catch (e) {} }
 let motionSentAt = 0;
 function sendMotion() {
   if (!inner || Date.now() - motionSentAt < 4000) return;
   motionSentAt = Date.now();
   try { inner.postMessage({ fs: 'motion' }, innerOrigin); } catch (e) {}
 }
-const kidName = (id) => (kids.find((k) => k.id === id) || { name: id }).name;
+const kidName = (id) => (people().find((k) => k.id === id) || { name: id }).name;
 
 /* камера */
 let stream = null, camErr = '', ready = false, loadErr = '';
@@ -239,7 +246,7 @@ function drawReview() {
     const dt = new Date(p.t);
     sm.textContent = dt.toLocaleDateString('ru-RU', { day: 'numeric', month: 'short' }) + ', ' + dt.toLocaleTimeString('ru-RU', { hour: '2-digit', minute: '2-digit' }) + (p.g ? ' · похоже на ' + kidName(p.g) : '');
     w.append(sm);
-    for (const k of kids) {
+    for (const k of people()) {
       const bt = document.createElement('button'); bt.type = 'button'; bt.className = 'b' + (k.id === p.g ? ' p' : ''); bt.textContent = k.name;
       bt.onclick = () => {
         faces[k.id] = (faces[k.id] || []).concat([p.d]).slice(-MAX_SAMPLES);
@@ -281,9 +288,9 @@ function finishCapture() {
 function drawList() {
   const list = $('#list'); list.textContent = '';
   if (!kids.length) { list.innerHTML = '<div class="hint">Список детей появится, когда загрузится экран.</div>'; return; }
-  for (const k of kids) {
+  for (const k of people()) {
     const row = document.createElement('div'); row.className = 'row';
-    const n = document.createElement('span'); n.className = 'n'; n.textContent = k.name;
+    const n = document.createElement('span'); n.className = 'n'; n.textContent = k.name + (isAdult(k.id) ? ' · родитель' : '');
     const c = document.createElement('span'); c.className = 'c'; c.textContent = faces[k.id] ? 'запомнен' : 'не запомнен'; n.appendChild(c);
     const a = document.createElement('button'); a.className = 'b p'; a.type = 'button'; a.textContent = faces[k.id] ? 'Ещё снимки' : 'Запомнить';
     a.onclick = () => { if (!capturing) { capturing = { id: k.id, got: [], until: Date.now() + 12000 }; $('#live').textContent = k.name + ', смотри на экран'; } };
@@ -317,7 +324,7 @@ function openSet() { $('#set').hidden = false; drawList(); drawReview(); status(
 $('#close').onclick = () => { capturing = null; $('#set').hidden = true; pv.srcObject = null; $('#live').textContent = ''; status(); };
 
 /* обёртка сама обновляется, когда на GitHub выходит новая версия (проверка раз в 30 минут) */
-const WRAP_VER = '4';
+const WRAP_VER = '5';
 setInterval(() => {
   if (capturing || !$('#set').hidden) return;
   fetch('./version.txt', { cache: 'no-store' }).then((r) => r.ok ? r.text() : WRAP_VER)
