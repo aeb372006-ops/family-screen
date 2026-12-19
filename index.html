@@ -47,12 +47,17 @@ button.p{background:#181a1f;color:#fff;border-color:#181a1f}
   <div class="hint" id="st"></div>
   <div id="list"></div>
   <div id="rv"></div>
+  <h3 style="margin:14px 0 4px;font-size:19px">Температура из Home Assistant</h3>
+  <div class="hint">Адрес и токен хранятся только на этом iPad. Нужен адрес https:// (обычный http:// из этой страницы Safari не откроет).</div>
+  <input id="haurl" type="url" placeholder="https://адрес-home-assistant" autocomplete="off" autocapitalize="off" spellcheck="false" style="width:100%;box-sizing:border-box;font:600 16px -apple-system,Arial,sans-serif;padding:10px;border:2px solid #e3dfd8;border-radius:12px;margin:4px 0">
+  <input id="hatok" type="password" placeholder="Долгосрочный токен доступа" autocomplete="off" style="width:100%;box-sizing:border-box;font:600 16px -apple-system,Arial,sans-serif;padding:10px;border:2px solid #e3dfd8;border-radius:12px;margin:4px 0">
+  <div class="row"><span class="n" id="hast"></span><button class="b" type="button" id="haoff">Убрать</button><button class="b p" type="button" id="hasave">Сохранить и проверить</button></div>
   <div class="row"><span class="n"></span><button class="b p" type="button" id="close">Готово</button></div>
 </div></div>
 <script type="module">
 import * as faceapi from './vendor/face-api.esm.js';
 
-const LS = { url: 'fsUrl', faces: 'fsFaces', kids: 'fsKids', pend: 'fsPending', skip: 'fsSkip', adults: 'fsAdults' };
+const LS = { url: 'fsUrl', faces: 'fsFaces', kids: 'fsKids', pend: 'fsPending', skip: 'fsSkip', adults: 'fsAdults', haUrl: 'fsHaUrl', haTok: 'fsHaToken' };
 const THR = 0.48, MARGIN = 0.06, MIN_FACE = 0.16, MAX_SAMPLES = 60, COOLDOWN = 25000;
 const $ = (s) => document.querySelector(s);
 const app = $('#app'), cam = $('#cam'), pv = $('#pv'), dot = $('#dot');
@@ -99,6 +104,7 @@ addEventListener('message', (e) => {
   if (!d || d.fs !== 'hello') return;
   inner = e.source; innerOrigin = e.origin; helloAt = Date.now();
   try { inner.postMessage({ fs: 'hi' }, innerOrigin); } catch (err) {}
+  if (haLast.length) sendTemps();
   if (Array.isArray(d.kids)) {
     kids = d.kids.filter((k) => k && typeof k.id === 'string').map((k) => ({ id: String(k.id).slice(0, 20), name: String(k.name || k.id).slice(0, 40) }));
     localStorage.setItem(LS.kids, JSON.stringify(kids));
@@ -315,16 +321,52 @@ function status() {
   else { cls = 'on'; txt = 'Распознавание работает.'; }
   dot.className = cls; $('#st').textContent = txt;
 }
+
+/* температура в комнатах из Home Assistant: запрос идёт прямо с этого iPad, токен хранится только здесь */
+let haLast = [], haErr = '';
+function haConf() { return { url: (localStorage.getItem(LS.haUrl) || '').replace(/\/+$/, ''), tok: localStorage.getItem(LS.haTok) || '' }; }
+function sendTemps() { if (inner) { try { inner.postMessage({ fs: 'temps', list: haLast }, innerOrigin); } catch (e) {} } }
+async function pullTemps() {
+  const c = haConf();
+  if (!c.url || !c.tok) { haErr = 'не настроено'; return; }
+  if (!/^https:\/\//i.test(c.url)) { haErr = 'нужен адрес https://'; return; }
+  try {
+    const r = await fetch(c.url + '/api/states', { headers: { Authorization: 'Bearer ' + c.tok }, cache: 'no-store' });
+    if (r.status === 401) { haErr = 'Home Assistant не принял токен'; return; }
+    if (!r.ok) { haErr = 'Home Assistant ответил ' + r.status; return; }
+    const all = await r.json();
+    haLast = (Array.isArray(all) ? all : []).filter((x) => x && /^sensor\./.test(x.entity_id) && x.attributes && x.attributes.device_class === 'temperature' && isFinite(parseFloat(x.state)))
+      .map((x) => ({ n: String(x.attributes.friendly_name || x.entity_id).replace(/\s*(температура|temperature)\s*/ig, ' ').trim().slice(0, 30), t: Math.round(parseFloat(x.state) * 10) / 10 }))
+      .sort((a, b) => a.n.localeCompare(b.n, 'ru')).slice(0, 16);
+    haErr = haLast.length ? '' : 'датчиков температуры не нашлось';
+    sendTemps();
+  } catch (e) { haErr = 'нет связи (проверьте адрес и разрешение для этой страницы в настройках Home Assistant)'; }
+}
+function haStatus() {
+  const c = haConf();
+  $('#haurl').value = c.url; $('#hatok').value = ''; $('#hatok').placeholder = c.tok ? 'Токен сохранён (введите новый, чтобы заменить)' : 'Долгосрочный токен доступа';
+  $('#hast').textContent = !c.url || !c.tok ? 'Не настроено' : haErr ? 'Ошибка: ' + haErr : 'Работает: ' + haLast.length + ' датч.';
+}
+$('#hasave').onclick = async () => {
+  const u = $('#haurl').value.trim(), t = $('#hatok').value.trim();
+  if (u) localStorage.setItem(LS.haUrl, u);
+  if (t) localStorage.setItem(LS.haTok, t);
+  $('#hast').textContent = 'Проверяю…';
+  await pullTemps(); haStatus();
+};
+$('#haoff').onclick = () => { localStorage.removeItem(LS.haUrl); localStorage.removeItem(LS.haTok); haLast = []; haErr = ''; sendTemps(); haStatus(); };
+setInterval(pullTemps, 2 * 60000);
+pullTemps();
 let holdT = null;
 dot.addEventListener('touchstart', (e) => { e.preventDefault(); holdT = setTimeout(openSet, 1200); }, { passive: false });
 dot.addEventListener('touchend', () => clearTimeout(holdT));
 dot.addEventListener('mousedown', () => { holdT = setTimeout(openSet, 1200); });
 dot.addEventListener('mouseup', () => clearTimeout(holdT));
-function openSet() { $('#set').hidden = false; drawList(); drawReview(); status(); startCam().then(() => { if (stream) { pv.srcObject = stream; pv.play().catch(() => {}); } }); }
+function openSet() { $('#set').hidden = false; drawList(); drawReview(); status(); haStatus(); startCam().then(() => { if (stream) { pv.srcObject = stream; pv.play().catch(() => {}); } }); }
 $('#close').onclick = () => { capturing = null; $('#set').hidden = true; pv.srcObject = null; $('#live').textContent = ''; status(); };
 
 /* обёртка сама обновляется, когда на GitHub выходит новая версия (проверка раз в 30 минут) */
-const WRAP_VER = '5';
+const WRAP_VER = '6';
 setInterval(() => {
   if (capturing || !$('#set').hidden) return;
   fetch('./version.txt', { cache: 'no-store' }).then((r) => r.ok ? r.text() : WRAP_VER)
