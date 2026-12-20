@@ -415,7 +415,7 @@ function drawList() {
     drawList(); capturing = { id, got: [], until: Date.now() + 12000 }; $('#live').textContent = kidName(id) + ', смотри на экран';
   };
   const gt = document.createElement('button'); gt.type = 'button'; gt.className = 'b'; gt.textContent = 'Показать приветствие';
-  gt.onclick = () => greet(gi.value.trim() || 'гость');
+  gt.onclick = () => { $('#close').onclick(); greet(gi.value.trim() || 'гость'); };
   ga.append(gi, gs, gt); list.append(ga);
 }
 function status() {
@@ -527,7 +527,7 @@ function openSet() { $('#set').hidden = false; drawList(); drawReview(); status(
 $('#close').onclick = () => { capturing = null; $('#set').hidden = true; pv.srcObject = null; $('#live').textContent = ''; status(); };
 
 /* обёртка сама обновляется, когда на GitHub выходит новая версия (проверка раз в 5 минут) */
-const WRAP_VER = "10";
+const WRAP_VER = "11";
 setInterval(() => {
   if (capturing || !$('#set').hidden) return;
   fetch('./version.txt', { cache: 'no-store' }).then((r) => r.ok ? r.text() : WRAP_VER)
