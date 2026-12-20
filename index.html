@@ -520,7 +520,9 @@ $('#haoff').onclick = () => { localStorage.removeItem(LS.haUrl); localStorage.re
 setInterval(pullTemps, 2 * 60000);
 pullTemps();
 /* пылесос из Home Assistant: читаем vacuum.* из того же /api/states, команды шлёт только страница по нажатию */
-let vacLast = null, vacInfo = '', vacSvc = null, vacSvcAt = 0;
+let vacLast = null, vacInfo = '', vacSvc = null, vacSvcAt = 0, vacMqtt = false;
+/* кнопки виртуального устройства vacuum на контроллере Wiren Board: только этот список, через mqtt.publish в HA */
+const WB_VAC = ['wc_kids', 'living', 'wardrobe', 'hall', 'bath_main', 'bedroom', 'entrance', 'corridor', 'girls', 'boys', 'kids', 'wet', 'common', 'island', 'table', 'kitchen', 'all', 'dock', 'stop'];
 const VAC_STATE = { cleaning: 'Убирает', docked: 'На базе', returning: 'Едет на базу', idle: 'Ждёт', paused: 'Пауза', error: 'Ошибка', unavailable: 'Нет связи', unknown: 'Нет данных' };
 function sendVac() { if (inner) { try { inner.postMessage({ fs: 'vac', vac: vacLast }, innerOrigin); } catch (e) {} } }
 function vacRooms(a) {
@@ -541,6 +543,7 @@ async function vacServices(c) {
     if (!r.ok) return vacSvc;
     const all = await r.json(), has = (d, s) => (Array.isArray(all) ? all : []).some((x) => x && x.domain === d && x.services && x.services[s]);
     vacSvc = has('dreame_vacuum', 'vacuum_clean_segment') ? 'dreame_vacuum' : has('xiaomi_miio', 'vacuum_clean_segment') ? 'xiaomi_miio' : '';
+    vacMqtt = has('mqtt', 'publish');
     vacSvcAt = Date.now();
   } catch (e) {}
   return vacSvc;
@@ -555,15 +558,20 @@ async function vacRead(all, c) {
     bat = b ? parseInt(b.state, 10) : NaN;
   }
   const svc = await vacServices(c), rooms = vacRooms(a);
-  vacLast = { e: v.entity_id, n: String(a.friendly_name || 'Пылесос').slice(0, 40), s: v.state, st: VAC_STATE[v.state] || v.state, bat: bat >= 0 ? bat : null, rooms, seg: !!svc };
-  vacInfo = 'Пылесос: ' + vacLast.n + ', ' + vacLast.st + (svc ? ', уборка по комнатам через ' + svc + (rooms.length ? ' (' + rooms.length + ' комн. из HA)' : ' (комнаты из списка экрана)') : ', уборка по комнатам в HA не найдена') + '.';
+  vacLast = { e: v.entity_id, n: String(a.friendly_name || 'Пылесос').slice(0, 40), s: v.state, st: VAC_STATE[v.state] || v.state, bat: bat >= 0 ? bat : null, rooms, seg: !!svc, wb: vacMqtt };
+  vacInfo = 'Пылесос: ' + vacLast.n + ', ' + vacLast.st + (vacMqtt ? ', комнаты через кнопки Wiren Board' : svc ? ', уборка по комнатам через ' + svc + (rooms.length ? ' (' + rooms.length + ' комн. из HA)' : ' (комнаты из списка экрана)') : ', уборка по комнатам в HA не найдена') + '.';
   sendVac();
 }
 async function vacCmd(d) {
   const c = haConf(), say = (ok, msg) => { if (inner) { try { inner.postMessage({ fs: 'vacRes', ok, msg }, innerOrigin); } catch (e) {} } };
   if (!vacLast || !c.url || !c.tok) { say(false, 'Пылесос не подключён'); return; }
   let path = '', body = { entity_id: vacLast.e };
-  if (d.cmd === 'start') path = 'vacuum/start';
+  if (d.cmd === 'wb') {
+    const id = String(d.id || '');
+    if (WB_VAC.indexOf(id) < 0) { say(false, 'Нет такой кнопки'); return; }
+    if (!vacMqtt) { say(false, 'В Home Assistant нет MQTT'); return; }
+    path = 'mqtt/publish'; body = { topic: '/devices/vacuum/controls/' + id + '/on', payload: '1' };
+  } else if (d.cmd === 'start') path = 'vacuum/start';
   else if (d.cmd === 'pause') path = 'vacuum/pause';
   else if (d.cmd === 'dock') path = 'vacuum/return_to_base';
   else if (d.cmd === 'rooms') {
@@ -578,7 +586,8 @@ async function vacCmd(d) {
     const r = await fetch(c.url + '/api/services/' + path, { method: 'POST', headers: { Authorization: 'Bearer ' + c.tok, 'Content-Type': 'application/json' }, body: JSON.stringify(body), signal: ac ? ac.signal : undefined });
     clearTimeout(to);
     if (!r.ok) { say(false, 'Home Assistant ответил ' + r.status); return; }
-    say(true, d.cmd === 'dock' ? 'Отправил на базу' : d.cmd === 'pause' ? 'Пауза' : 'Уборка запущена');
+    const k = d.cmd === 'wb' ? d.id : d.cmd;
+    say(true, k === 'dock' ? 'Отправил на базу' : k === 'pause' ? 'Пауза' : k === 'stop' ? 'Остановил' : 'Уборка запущена');
   } catch (e) { say(false, 'Нет связи с Home Assistant'); }
   setTimeout(pullTemps, 4000); setTimeout(pullTemps, 15000);
 }
@@ -591,7 +600,7 @@ function openSet() { $('#set').hidden = false; drawList(); drawReview(); status(
 $('#close').onclick = () => { capturing = null; $('#set').hidden = true; pv.srcObject = null; $('#live').textContent = ''; status(); };
 
 /* обёртка сама обновляется, когда на GitHub выходит новая версия (проверка раз в 5 минут) */
-const WRAP_VER = "13";
+const WRAP_VER = "14";
 setInterval(() => {
   if (capturing || !$('#set').hidden) return;
   fetch('./version.txt', { cache: 'no-store' }).then((r) => r.ok ? r.text() : WRAP_VER)
