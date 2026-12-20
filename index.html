@@ -31,12 +31,21 @@ button.p{background:#181a1f;color:#fff;border-color:#181a1f}
 .pc img{width:84px;height:84px;border-radius:14px;object-fit:cover;flex:none;transform:scaleX(-1);background:#111}
 .pc .w{flex:1;min-width:200px}.pc .w small{display:block;color:#696d76;font-size:13px;margin-bottom:6px}
 .pc .w button{margin:0 6px 6px 0}
+#hello{position:fixed;left:0;top:0;width:100%;height:100%;z-index:8;background:rgba(8,10,30,.72);display:flex;align-items:center;justify-content:center}
+#hello[hidden]{display:none}
+#hello canvas{position:absolute;left:0;top:0;width:100%;height:100%}
+#hello .t{position:relative;text-align:center;color:#fff;font:900 64px/1.1 -apple-system,"Helvetica Neue",Arial,sans-serif;text-shadow:0 4px 24px rgba(0,0,0,.6);padding:0 24px;animation:hpop .9s cubic-bezier(.2,1.6,.4,1) both}
+#hello .t small{display:block;font-size:30px;font-weight:800;margin-top:14px;opacity:.9}
+@keyframes hpop{0%{transform:scale(.3);opacity:0}100%{transform:scale(1);opacity:1}}
+.gadd{display:flex;gap:8px;flex-wrap:wrap;margin-top:6px}
+.gadd input{flex:1;min-width:160px;font:600 16px -apple-system,Arial,sans-serif;padding:10px;border:2px solid #e3dfd8;border-radius:12px}
 #msg{position:fixed;left:50%;top:40%;transform:translate(-50%,-50%);font:800 22px -apple-system,Arial,sans-serif;color:#181a1f;text-align:center;max-width:80vw}
 </style>
 </head>
 <body>
 <iframe id="app" title="Семейный экран" hidden></iframe>
 <div id="msg" hidden></div>
+<div id="hello" hidden><canvas></canvas><div class="t"></div></div>
 <video id="cam" playsinline muted autoplay></video>
 <button id="dot" class="wait" type="button" aria-label="Камера"></button>
 <div id="set" hidden><div class="box">
@@ -57,7 +66,7 @@ button.p{background:#181a1f;color:#fff;border-color:#181a1f}
 <script type="module">
 import * as faceapi from './vendor/face-api.esm.js';
 
-const LS = { url: 'fsUrl', faces: 'fsFaces', kids: 'fsKids', pend: 'fsPending', skip: 'fsSkip', adults: 'fsAdults', haUrl: 'fsHaUrl', haTok: 'fsHaToken' };
+const LS = { url: 'fsUrl', faces: 'fsFaces', kids: 'fsKids', pend: 'fsPending', skip: 'fsSkip', adults: 'fsAdults', guests: 'fsGuests', haUrl: 'fsHaUrl', haTok: 'fsHaToken' };
 const THR = 0.48, MARGIN = 0.06, MIN_FACE = 0.16, MAX_SAMPLES = 60, COOLDOWN = 25000;
 const $ = (s) => document.querySelector(s);
 const app = $('#app'), cam = $('#cam'), pv = $('#pv'), dot = $('#dot');
@@ -78,7 +87,11 @@ else { $('#msg').textContent = 'Откройте ссылку для настр�
 let inner = null, innerOrigin = null, helloAt = 0;
 let kids = []; try { kids = JSON.parse(localStorage.getItem(LS.kids) || '[]'); } catch (e) {}
 let adults = []; try { adults = JSON.parse(localStorage.getItem(LS.adults) || '[]'); } catch (e) {}
-const people = () => kids.concat(adults);
+/* гости — люди не из семьи: имя и образцы лица хранятся только на этом iPad */
+let guests = []; try { guests = JSON.parse(localStorage.getItem(LS.guests) || '[]'); } catch (e) {}
+const saveGuests = () => localStorage.setItem(LS.guests, JSON.stringify(guests));
+const isGuest = (id) => guests.some((g) => g.id === id);
+const people = () => kids.concat(adults, guests);
 const isAdult = (id) => adults.some((a) => a.id === id);
 let faces = {}; try { faces = JSON.parse(localStorage.getItem(LS.faces) || '{}'); } catch (e) {}
 /* кадры на разбор: кого не узнал или узнал неуверенно. Лежат только здесь, старше 7 дней удаляются сами */
@@ -207,7 +220,8 @@ async function loop() {
         if (!$('#set').hidden) $('#live').textContent = r.id ? 'Вижу: ' + kidName(r.id) : (r.best ? 'Не уверен (' + kidName(r.best) + '?)' : 'Лицо есть, но никто не запомнен');
         else if (r.id) {
           streak = streak.id === r.id ? { id: r.id, n: streak.n + 1 } : { id: r.id, n: 1 };
-          if (streak.n >= 2 && Date.now() - (lastSent[r.id] || 0) > COOLDOWN) { lastSent[r.id] = Date.now(); openKid(r.id); }
+          if (isGuest(r.id)) { if (streak.n >= 3 && Date.now() - (guestAt[r.id] || 0) > GUEST_COOLDOWN) { guestAt[r.id] = Date.now(); greet(kidName(r.id)); } }
+          else if (streak.n >= 2 && Date.now() - (lastSent[r.id] || 0) > COOLDOWN) { lastSent[r.id] = Date.now(); openKid(r.id); }
         } else streak = { id: null, n: 0 };
       } else {
         if (!$('#set').hidden) $('#live').textContent = 'Лица не видно';
@@ -218,6 +232,68 @@ async function loop() {
   } catch (e) { busy = false; }
   status();
   setTimeout(loop, wait);
+}
+
+/* приветствие гостя: имя и салют на 7 секунд, касание закрывает; одного гостя не чаще раза в 20 минут */
+const GUEST_COOLDOWN = 20 * 60000, guestAt = {};
+let helloT = null, fwRun = 0;
+function greet(name) {
+  const h = $('#hello'), t = h.querySelector('.t');
+  const hour = new Date().getHours();
+  t.textContent = 'Привет, ' + name + '!';
+  const sm = document.createElement('small'); sm.textContent = (hour < 12 ? 'Доброе утро' : hour < 18 ? 'Добрый день' : 'Добрый вечер') + ', рады тебя видеть 🎉'; t.append(sm);
+  t.style.animation = 'none'; void t.offsetWidth; t.style.animation = '';
+  h.hidden = false; fireworks(h.querySelector('canvas'));
+  clearTimeout(helloT); helloT = setTimeout(hideHello, 7000);
+}
+function hideHello() { $('#hello').hidden = true; fwRun++; }
+$('#hello').addEventListener('click', hideHello);
+function fireworks(cv) {
+  const run = ++fwRun, dpr = Math.min(2, window.devicePixelRatio || 1);
+  const W = cv.width = innerWidth * dpr, H = cv.height = innerHeight * dpr, ctx = cv.getContext('2d');
+  const cols = ['#ff4d4d', '#ffd23f', '#3ee07c', '#4dc3ff', '#c77dff', '#ff8fd0', '#ffffff'];
+  const parts = [], rockets = [];
+  let last = performance.now(), launchIn = 0, t0 = last;
+  function launch() {
+    rockets.push({ x: W * (0.15 + Math.random() * 0.7), y: H, vx: (Math.random() - 0.5) * 2 * dpr, vy: -(H * 0.0105 + Math.random() * H * 0.003), ty: H * (0.15 + Math.random() * 0.35), c: cols[Math.floor(Math.random() * cols.length)] });
+  }
+  function burst(r) {
+    const n = 70 + Math.floor(Math.random() * 40), c2 = cols[Math.floor(Math.random() * cols.length)];
+    for (let i = 0; i < n; i++) {
+      const a = Math.PI * 2 * i / n, sp = (2 + Math.random() * 4) * dpr;
+      parts.push({ x: r.x, y: r.y, vx: Math.cos(a) * sp, vy: Math.sin(a) * sp, life: 1, c: Math.random() < 0.5 ? r.c : c2 });
+    }
+  }
+  function frame(now) {
+    if (run !== fwRun) { ctx.clearRect(0, 0, W, H); return; }
+    const dt = Math.min(3, (now - last) / 16.7); last = now;
+    ctx.globalCompositeOperation = 'destination-out'; ctx.fillStyle = 'rgba(0,0,0,0.22)'; ctx.fillRect(0, 0, W, H);
+    ctx.globalCompositeOperation = 'lighter';
+    launchIn -= dt;
+    if (launchIn <= 0 && now - t0 < 6000) { launch(); if (Math.random() < 0.5) launch(); launchIn = 14 + Math.random() * 14; }
+    for (let i = rockets.length - 1; i >= 0; i--) {
+      const r = rockets[i]; r.x += r.vx * dt; r.y += r.vy * dt; r.vy += 0.12 * dpr * dt;
+      ctx.fillStyle = r.c; ctx.beginPath(); ctx.arc(r.x, r.y, 3 * dpr, 0, 7); ctx.fill();
+      if (r.y <= r.ty || r.vy >= 0) { burst(r); rockets.splice(i, 1); }
+    }
+    for (let i = parts.length - 1; i >= 0; i--) {
+      const p = parts[i]; p.x += p.vx * dt; p.y += p.vy * dt; p.vy += 0.06 * dpr * dt; p.vx *= 0.985; p.vy *= 0.985; p.life -= 0.012 * dt;
+      if (p.life <= 0) { parts.splice(i, 1); continue; }
+      ctx.globalAlpha = p.life; ctx.fillStyle = p.c; ctx.beginPath(); ctx.arc(p.x, p.y, 2.4 * dpr, 0, 7); ctx.fill();
+    }
+    ctx.globalAlpha = 1;
+    requestAnimationFrame(frame);
+  }
+  ctx.clearRect(0, 0, W, H); launch(); launch(); requestAnimationFrame(frame);
+}
+function addGuest(name) {
+  name = String(name || '').replace(/\s+/g, ' ').trim().slice(0, 30);
+  if (!name) return null;
+  const old = guests.find((g) => g.name.toLowerCase() === name.toLowerCase());
+  if (old) return old.id;
+  const id = 'g' + Date.now().toString(36);
+  guests.push({ id, name }); saveGuests();
+  return id;
 }
 
 /* сбор кадров на разбор: не чаще раза в 6 секунд и не больше 3 за один подход, похожие подряд не дублируем */
@@ -242,7 +318,7 @@ function drawReview() {
   if (!pend.length) return;
   const h = document.createElement('h3'); h.textContent = 'Кого я не узнал (' + pend.length + ')'; box.append(h);
   const hint = document.createElement('div'); hint.className = 'hint';
-  hint.textContent = 'Нажмите, кто это: снимок добавится к его образцам, и экран будет лучше узнавать с этого ракурса. «Не наш» удаляет кадр, и этого человека экран больше не будет предлагать. Неразобранные кадры удаляются сами через 7 дней.';
+  hint.textContent = 'Нажмите, кто это: снимок добавится к его образцам, и экран будет лучше узнавать с этого ракурса. «+ Гость» запоминает человека не из семьи под именем, при следующем подходе экран его поприветствует. «Не наш» удаляет кадр, и этого человека экран больше не будет предлагать. Неразобранные кадры удаляются сами через 7 дней.';
   box.append(hint);
   for (const p of pend.slice().reverse()) {
     const row = document.createElement('div'); row.className = 'pc';
@@ -261,6 +337,21 @@ function drawReview() {
       };
       w.append(bt);
     }
+    const gb = document.createElement('button'); gb.type = 'button'; gb.className = 'b'; gb.textContent = '+ Гость';
+    gb.onclick = () => {
+      gb.hidden = true;
+      const fm = document.createElement('div'); fm.className = 'gadd';
+      const inp = document.createElement('input'); inp.placeholder = 'Имя гостя'; inp.maxLength = 30; inp.autocomplete = 'off';
+      const ok = document.createElement('button'); ok.type = 'button'; ok.className = 'b p'; ok.textContent = 'Сохранить';
+      ok.onclick = () => {
+        const id = addGuest(inp.value); if (!id) { inp.focus(); return; }
+        faces[id] = (faces[id] || []).concat([p.d]).slice(-MAX_SAMPLES);
+        localStorage.setItem(LS.faces, JSON.stringify(faces));
+        pend = pend.filter((q) => q !== p); savePend(); drawReview(); drawList();
+      };
+      fm.append(inp, ok); w.append(fm); inp.focus();
+    };
+    w.append(gb);
     const no = document.createElement('button'); no.type = 'button'; no.className = 'b'; no.textContent = 'Не наш';
     no.onclick = () => { skip = skip.concat([p.d]).slice(-80); localStorage.setItem(LS.skip, JSON.stringify(skip)); pend = pend.filter((q) => q !== p); savePend(); drawReview(); };
     w.append(no);
@@ -286,7 +377,10 @@ function finishCapture() {
     faces[c.id] = (faces[c.id] || []).concat(c.got).slice(-MAX_SAMPLES);
     localStorage.setItem(LS.faces, JSON.stringify(faces));
     $('#live').textContent = 'Запомнил: ' + kidName(c.id);
-  } else $('#live').textContent = 'Не получилось, лицо было плохо видно. Попробуйте ещё раз.';
+  } else {
+    $('#live').textContent = 'Не получилось, лицо было плохо видно. Попробуйте ещё раз.';
+    if (isGuest(c.id) && !faces[c.id]) { guests = guests.filter((g) => g.id !== c.id); saveGuests(); }
+  }
   drawList();
 }
 
@@ -296,18 +390,33 @@ function drawList() {
   if (!kids.length) { list.innerHTML = '<div class="hint">Список детей появится, когда загрузится экран.</div>'; return; }
   for (const k of people()) {
     const row = document.createElement('div'); row.className = 'row';
-    const n = document.createElement('span'); n.className = 'n'; n.textContent = k.name + (isAdult(k.id) ? ' · родитель' : '');
+    const n = document.createElement('span'); n.className = 'n'; n.textContent = k.name + (isAdult(k.id) ? ' · родитель' : isGuest(k.id) ? ' · гость' : '');
     const c = document.createElement('span'); c.className = 'c'; c.textContent = faces[k.id] ? 'запомнен' : 'не запомнен'; n.appendChild(c);
     const a = document.createElement('button'); a.className = 'b p'; a.type = 'button'; a.textContent = faces[k.id] ? 'Ещё снимки' : 'Запомнить';
     a.onclick = () => { if (!capturing) { capturing = { id: k.id, got: [], until: Date.now() + 12000 }; $('#live').textContent = k.name + ', смотри на экран'; } };
     row.append(n, a);
-    if (faces[k.id]) {
+    if (isGuest(k.id)) {
+      const x = document.createElement('button'); x.className = 'b'; x.type = 'button'; x.textContent = 'Удалить';
+      x.onclick = () => { delete faces[k.id]; localStorage.setItem(LS.faces, JSON.stringify(faces)); guests = guests.filter((g) => g.id !== k.id); saveGuests(); drawList(); drawReview(); };
+      row.append(x);
+    } else if (faces[k.id]) {
       const x = document.createElement('button'); x.className = 'b'; x.type = 'button'; x.textContent = 'Стереть';
       x.onclick = () => { delete faces[k.id]; localStorage.setItem(LS.faces, JSON.stringify(faces)); drawList(); };
       row.append(x);
     }
     list.append(row);
   }
+  const ga = document.createElement('div'); ga.className = 'gadd';
+  const gi = document.createElement('input'); gi.placeholder = 'Имя гостя (не из семьи)'; gi.maxLength = 30; gi.autocomplete = 'off';
+  const gs = document.createElement('button'); gs.type = 'button'; gs.className = 'b p'; gs.textContent = 'Запомнить гостя';
+  gs.onclick = () => {
+    if (capturing) return;
+    const id = addGuest(gi.value); if (!id) { gi.focus(); return; }
+    drawList(); capturing = { id, got: [], until: Date.now() + 12000 }; $('#live').textContent = kidName(id) + ', смотри на экран';
+  };
+  const gt = document.createElement('button'); gt.type = 'button'; gt.className = 'b'; gt.textContent = 'Показать приветствие';
+  gt.onclick = () => greet(gi.value.trim() || 'гость');
+  ga.append(gi, gs, gt); list.append(ga);
 }
 function status() {
   let cls = 'wait', txt = '';
@@ -374,7 +483,9 @@ async function pullTemps() {
     /* /api/template даёт производителя и комнату, но работает только для администратора HA; при любой неудаче — обычный список /api/states */
     if (Date.now() > haTplOffUntil) {
       try {
-        const t = await fetch(c.url + '/api/template', { method: 'POST', headers: { Authorization: 'Bearer ' + c.tok, 'Content-Type': 'application/json' }, body: JSON.stringify({ template: HA_TPL }), cache: 'no-store' });
+        const ac = typeof AbortController === 'function' ? new AbortController() : null, to = ac ? setTimeout(() => ac.abort(), 8000) : 0;
+        const t = await fetch(c.url + '/api/template', { method: 'POST', headers: { Authorization: 'Bearer ' + c.tok, 'Content-Type': 'application/json' }, body: JSON.stringify({ template: HA_TPL }), cache: 'no-store', signal: ac ? ac.signal : undefined });
+        clearTimeout(to);
         if (t.ok) { const v = JSON.parse(await t.text()); if (Array.isArray(v)) rows = v; }
       } catch (e) { rows = null; }
       if (!rows) haTplOffUntil = Date.now() + 60 * 60000;
@@ -415,13 +526,13 @@ dot.addEventListener('mouseup', () => clearTimeout(holdT));
 function openSet() { $('#set').hidden = false; drawList(); drawReview(); status(); haStatus(); startCam().then(() => { if (stream) { pv.srcObject = stream; pv.play().catch(() => {}); } }); }
 $('#close').onclick = () => { capturing = null; $('#set').hidden = true; pv.srcObject = null; $('#live').textContent = ''; status(); };
 
-/* обёртка сама обновляется, когда на GitHub выходит новая версия (проверка раз в 30 минут) */
-const WRAP_VER = "9";
+/* обёртка сама обновляется, когда на GitHub выходит новая версия (проверка раз в 5 минут) */
+const WRAP_VER = "10";
 setInterval(() => {
   if (capturing || !$('#set').hidden) return;
   fetch('./version.txt', { cache: 'no-store' }).then((r) => r.ok ? r.text() : WRAP_VER)
-    .then((v) => { if (v.trim() && v.trim() !== WRAP_VER) location.reload(); }).catch(() => {});
-}, 30 * 60000);
+    .then((v) => { v = v.trim(); if (v && v !== WRAP_VER) location.replace(location.pathname + '?v=' + encodeURIComponent(v)); }).catch(() => {});
+}, 5 * 60000);
 
 status();
 savePend();
