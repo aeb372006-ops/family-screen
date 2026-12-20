@@ -114,10 +114,12 @@ addEventListener('message', (e) => {
   if (!/^https:\/\/[a-z0-9-]+\.googleusercontent\.com$/.test(e.origin)) return;
   const d = e.data;
   if (d && d.fs === 'open2gis' && e.source === inner) { location.href = 'dgis://'; return; }
+  if (d && d.fs === 'vacCmd' && e.source === inner) { vacCmd(d); return; }
   if (!d || d.fs !== 'hello') return;
   inner = e.source; innerOrigin = e.origin; helloAt = Date.now();
   try { inner.postMessage({ fs: 'hi' }, innerOrigin); } catch (err) {}
   if (haLast.length) sendTemps();
+  if (vacLast) sendVac();
   if (Array.isArray(d.kids)) {
     kids = d.kids.filter((k) => k && typeof k.id === 'string').map((k) => ({ id: String(k.id).slice(0, 20), name: String(k.name || k.id).slice(0, 40) }));
     localStorage.setItem(LS.kids, JSON.stringify(kids));
@@ -498,13 +500,14 @@ async function pullTemps() {
     haErr = haLast.length ? '' : 'датчиков температуры не нашлось (всего в HA: ' + rows.length + ')';
     haOkAt = Date.now();
     sendTemps();
+    vacRead(all, c);
   } catch (e) { haErr = (e && e.name === 'AbortError') ? 'Home Assistant не ответил за 20 секунд' : 'нет связи (проверьте адрес и разрешение для этой страницы в настройках Home Assistant)'; }
   finally { haBusy = 0; if (!$('#set').hidden) haStatus(); }
 }
 function haStatus() {
   const c = haConf();
   $('#haurl').value = c.url; $('#hatok').value = ''; $('#hatok').placeholder = c.tok ? 'Токен сохранён (введите новый, чтобы заменить)' : 'Долгосрочный токен доступа';
-  $('#hast').textContent = !c.url || !c.tok ? 'Не настроено' : haErr ? 'Ошибка: ' + haErr : (haOkAt ? 'Работает (' + new Date(haOkAt).toLocaleTimeString('ru-RU', { hour: '2-digit', minute: '2-digit' }) + '). ' + haInfo : 'Жду ответа Home Assistant…');
+  $('#hast').textContent = !c.url || !c.tok ? 'Не настроено' : haErr ? 'Ошибка: ' + haErr : (haOkAt ? 'Работает (' + new Date(haOkAt).toLocaleTimeString('ru-RU', { hour: '2-digit', minute: '2-digit' }) + '). ' + haInfo + ' ' + vacInfo : 'Жду ответа Home Assistant…');
 }
 $('#hasave').onclick = async () => {
   const u = $('#haurl').value.trim(), t = $('#hatok').value.trim();
@@ -516,6 +519,69 @@ $('#hasave').onclick = async () => {
 $('#haoff').onclick = () => { localStorage.removeItem(LS.haUrl); localStorage.removeItem(LS.haTok); haLast = []; haErr = ''; sendTemps(); haStatus(); };
 setInterval(pullTemps, 2 * 60000);
 pullTemps();
+/* пылесос из Home Assistant: читаем vacuum.* из того же /api/states, команды шлёт только страница по нажатию */
+let vacLast = null, vacInfo = '', vacSvc = null, vacSvcAt = 0;
+const VAC_STATE = { cleaning: 'Убирает', docked: 'На базе', returning: 'Едет на базу', idle: 'Ждёт', paused: 'Пауза', error: 'Ошибка', unavailable: 'Нет связи', unknown: 'Нет данных' };
+function sendVac() { if (inner) { try { inner.postMessage({ fs: 'vac', vac: vacLast }, innerOrigin); } catch (e) {} } }
+function vacRooms(a) {
+  let r = a.rooms, out = [];
+  if (r && !Array.isArray(r) && typeof r === 'object') { const k = Object.keys(r); r = r[a.selected_map] || r[k[0]]; }
+  if (!Array.isArray(r)) return [];
+  r.forEach((x) => {
+    const id = parseInt(x && (x.id != null ? x.id : x.room_id != null ? x.room_id : x.segment_id), 10);
+    if (id > 0 && id < 100) out.push({ id, n: String(x.name || x.custom_name || ('Комната ' + id)).slice(0, 30) });
+  });
+  return out.slice(0, 20);
+}
+/* какой сервис умеет уборку по комнатам: смотрим список сервисов HA раз в 30 минут */
+async function vacServices(c) {
+  if (vacSvc && Date.now() - vacSvcAt < 30 * 60000) return vacSvc;
+  try {
+    const r = await haFetch(c.url + '/api/services', c.tok, 20000);
+    if (!r.ok) return vacSvc;
+    const all = await r.json(), has = (d, s) => (Array.isArray(all) ? all : []).some((x) => x && x.domain === d && x.services && x.services[s]);
+    vacSvc = has('dreame_vacuum', 'vacuum_clean_segment') ? 'dreame_vacuum' : has('xiaomi_miio', 'vacuum_clean_segment') ? 'xiaomi_miio' : '';
+    vacSvcAt = Date.now();
+  } catch (e) {}
+  return vacSvc;
+}
+async function vacRead(all, c) {
+  const list = (Array.isArray(all) ? all : []).filter((x) => x && /^vacuum\./.test(x.entity_id));
+  if (!list.length) { vacLast = null; vacInfo = 'Пылесос в Home Assistant не найден.'; sendVac(); return; }
+  const v = list.find((x) => x.state !== 'unavailable') || list[0], a = v.attributes || {};
+  let bat = parseInt(a.battery_level, 10);
+  if (!(bat >= 0)) {
+    const base = v.entity_id.slice(7), b = all.find((x) => x && x.entity_id && x.entity_id.indexOf('sensor.' + base) === 0 && x.attributes && x.attributes.device_class === 'battery');
+    bat = b ? parseInt(b.state, 10) : NaN;
+  }
+  const svc = await vacServices(c), rooms = vacRooms(a);
+  vacLast = { e: v.entity_id, n: String(a.friendly_name || 'Пылесос').slice(0, 40), s: v.state, st: VAC_STATE[v.state] || v.state, bat: bat >= 0 ? bat : null, rooms, seg: !!svc };
+  vacInfo = 'Пылесос: ' + vacLast.n + ', ' + vacLast.st + (svc ? ', уборка по комнатам через ' + svc + (rooms.length ? ' (' + rooms.length + ' комн. из HA)' : ' (комнаты из списка экрана)') : ', уборка по комнатам в HA не найдена') + '.';
+  sendVac();
+}
+async function vacCmd(d) {
+  const c = haConf(), say = (ok, msg) => { if (inner) { try { inner.postMessage({ fs: 'vacRes', ok, msg }, innerOrigin); } catch (e) {} } };
+  if (!vacLast || !c.url || !c.tok) { say(false, 'Пылесос не подключён'); return; }
+  let path = '', body = { entity_id: vacLast.e };
+  if (d.cmd === 'start') path = 'vacuum/start';
+  else if (d.cmd === 'pause') path = 'vacuum/pause';
+  else if (d.cmd === 'dock') path = 'vacuum/return_to_base';
+  else if (d.cmd === 'rooms') {
+    const ids = (Array.isArray(d.ids) ? d.ids : []).map((x) => parseInt(x, 10)).filter((x) => x > 0 && x < 100).slice(0, 20);
+    const svc = await vacServices(c);
+    if (!ids.length) { say(false, 'Не выбраны комнаты'); return; }
+    if (!svc) { say(false, 'Home Assistant не умеет убирать по комнатам'); return; }
+    path = svc + '/vacuum_clean_segment'; body.segments = ids;
+  } else return;
+  try {
+    const ac = typeof AbortController === 'function' ? new AbortController() : null, to = ac ? setTimeout(() => ac.abort(), 20000) : 0;
+    const r = await fetch(c.url + '/api/services/' + path, { method: 'POST', headers: { Authorization: 'Bearer ' + c.tok, 'Content-Type': 'application/json' }, body: JSON.stringify(body), signal: ac ? ac.signal : undefined });
+    clearTimeout(to);
+    if (!r.ok) { say(false, 'Home Assistant ответил ' + r.status); return; }
+    say(true, d.cmd === 'dock' ? 'Отправил на базу' : d.cmd === 'pause' ? 'Пауза' : 'Уборка запущена');
+  } catch (e) { say(false, 'Нет связи с Home Assistant'); }
+  setTimeout(pullTemps, 4000); setTimeout(pullTemps, 15000);
+}
 let holdT = null;
 dot.addEventListener('touchstart', (e) => { e.preventDefault(); holdT = setTimeout(openSet, 1200); }, { passive: false });
 dot.addEventListener('touchend', () => clearTimeout(holdT));
@@ -525,7 +591,7 @@ function openSet() { $('#set').hidden = false; drawList(); drawReview(); status(
 $('#close').onclick = () => { capturing = null; $('#set').hidden = true; pv.srcObject = null; $('#live').textContent = ''; status(); };
 
 /* обёртка сама обновляется, когда на GitHub выходит новая версия (проверка раз в 5 минут) */
-const WRAP_VER = "12";
+const WRAP_VER = "13";
 setInterval(() => {
   if (capturing || !$('#set').hidden) return;
   fetch('./version.txt', { cache: 'no-store' }).then((r) => r.ok ? r.text() : WRAP_VER)
