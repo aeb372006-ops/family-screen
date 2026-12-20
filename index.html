@@ -330,7 +330,7 @@ function sendTemps() { if (inner) { try { inner.postMessage({ fs: 'temps', list:
    комната берётся из области (area) в HA, иначе из имени до « - »; если в комнате несколько датчиков Aqara,
    берётся датчик воздуха (не пола), при равенстве — первый по entity_id; выбор виден в настройках */
 const HA_TPL = "{%- set ns = namespace(o=[]) -%}{%- for s in states.sensor if s.attributes.device_class == 'temperature' -%}{%- set ns.o = ns.o + [{'e': s.entity_id, 'n': s.name, 's': s.state, 'a': area_name(s.entity_id), 'm': device_attr(s.entity_id, 'manufacturer'), 'md': device_attr(s.entity_id, 'model'), 'dn': device_attr(s.entity_id, 'name')}] -%}{%- endfor -%}{{ ns.o | tojson }}";
-let haInfo = '', haPicked = [];
+let haInfo = '', haPicked = [], haTplOffUntil = 0;
 function haRoom(x) {
   const a = String(x.a || '').trim();
   if (a) return a;
@@ -371,11 +371,14 @@ async function pullTemps() {
   if (!/^https:\/\//i.test(c.url)) { haErr = 'нужен адрес https://'; return; }
   try {
     let rows = null;
-    try {
-      const t = await fetch(c.url + '/api/template', { method: 'POST', headers: { Authorization: 'Bearer ' + c.tok, 'Content-Type': 'application/json' }, body: JSON.stringify({ template: HA_TPL }), cache: 'no-store' });
-      if (t.status === 401) { haErr = 'Home Assistant не принял токен'; return; }
-      if (t.ok) { const v = JSON.parse(await t.text()); if (Array.isArray(v)) rows = v; }
-    } catch (e) { rows = null; }
+    /* /api/template даёт производителя и комнату, но работает только для администратора HA; при любой неудаче — обычный список /api/states */
+    if (Date.now() > haTplOffUntil) {
+      try {
+        const t = await fetch(c.url + '/api/template', { method: 'POST', headers: { Authorization: 'Bearer ' + c.tok, 'Content-Type': 'application/json' }, body: JSON.stringify({ template: HA_TPL }), cache: 'no-store' });
+        if (t.ok) { const v = JSON.parse(await t.text()); if (Array.isArray(v)) rows = v; }
+      } catch (e) { rows = null; }
+      if (!rows) haTplOffUntil = Date.now() + 60 * 60000;
+    }
     if (!rows) {
       const r = await fetch(c.url + '/api/states', { headers: { Authorization: 'Bearer ' + c.tok }, cache: 'no-store' });
       if (r.status === 401) { haErr = 'Home Assistant не принял токен'; return; }
@@ -413,7 +416,7 @@ function openSet() { $('#set').hidden = false; drawList(); drawReview(); status(
 $('#close').onclick = () => { capturing = null; $('#set').hidden = true; pv.srcObject = null; $('#live').textContent = ''; status(); };
 
 /* обёртка сама обновляется, когда на GitHub выходит новая версия (проверка раз в 30 минут) */
-const WRAP_VER = "8";
+const WRAP_VER = "9";
 setInterval(() => {
   if (capturing || !$('#set').hidden) return;
   fetch('./version.txt', { cache: 'no-store' }).then((r) => r.ok ? r.text() : WRAP_VER)
