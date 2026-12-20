@@ -326,18 +326,51 @@ function status() {
 let haLast = [], haErr = '';
 function haConf() { return { url: (localStorage.getItem(LS.haUrl) || '').replace(/\/+$/, ''), tok: localStorage.getItem(LS.haTok) || '' }; }
 function sendTemps() { if (inner) { try { inner.postMessage({ fs: 'temps', list: haLast }, innerOrigin); } catch (e) {} } }
+/* одна плитка на комнату, только датчики Aqara; комната берётся из области (area) в HA, иначе из имени до « - » */
+const HA_TPL = "{%- set ns = namespace(o=[]) -%}{%- for s in states.sensor if s.attributes.device_class == 'temperature' -%}{%- set ns.o = ns.o + [{'e': s.entity_id, 'n': s.name, 's': s.state, 'a': area_name(s.entity_id), 'm': device_attr(s.entity_id, 'manufacturer'), 'md': device_attr(s.entity_id, 'model'), 'dn': device_attr(s.entity_id, 'name')}] -%}{%- endfor -%}{{ ns.o | tojson }}";
+let haInfo = '';
+function haRoom(x) {
+  const a = String(x.a || '').trim();
+  if (a) return a;
+  const n = String(x.n || x.e || '').trim(), m = n.match(/^(.+?)\s+[-–—]\s+/);
+  return (m ? m[1] : n.replace(/\s*(температура|temperature)\s*/ig, ' ')).trim();
+}
+function haGroup(rows) {
+  const ok = rows.filter((x) => x && isFinite(parseFloat(x.s)));
+  const isAq = (x) => /aqara|lumi/i.test([x.m, x.md, x.dn, x.n, x.e].join(' '));
+  let use = ok.filter(isAq), how = 'Aqara';
+  if (!use.length) { use = ok.filter((x) => !/xiaomi/i.test([x.m, x.md, x.dn, x.n, x.e].join(' '))); how = 'Aqara не опознаны, показаны все кроме Xiaomi'; }
+  const rooms = new Map();
+  for (const x of use) {
+    const r = haRoom(x).slice(0, 30); if (!r) continue;
+    if (!rooms.has(r)) rooms.set(r, []);
+    rooms.get(r).push(parseFloat(x.s));
+  }
+  const list = [...rooms].map(([n, v]) => ({ n, t: Math.round(v.reduce((p, q) => p + q, 0) / v.length * 10) / 10 }))
+    .sort((p, q) => p.n.localeCompare(q.n, 'ru')).slice(0, 12);
+  haInfo = how + ': ' + use.length + ' датч., ' + list.length + ' комн.';
+  return list;
+}
 async function pullTemps() {
   const c = haConf();
   if (!c.url || !c.tok) { haErr = 'не настроено'; return; }
   if (!/^https:\/\//i.test(c.url)) { haErr = 'нужен адрес https://'; return; }
   try {
-    const r = await fetch(c.url + '/api/states', { headers: { Authorization: 'Bearer ' + c.tok }, cache: 'no-store' });
-    if (r.status === 401) { haErr = 'Home Assistant не принял токен'; return; }
-    if (!r.ok) { haErr = 'Home Assistant ответил ' + r.status; return; }
-    const all = await r.json();
-    haLast = (Array.isArray(all) ? all : []).filter((x) => x && /^sensor\./.test(x.entity_id) && x.attributes && x.attributes.device_class === 'temperature' && isFinite(parseFloat(x.state)))
-      .map((x) => ({ n: String(x.attributes.friendly_name || x.entity_id).replace(/\s*(температура|temperature)\s*/ig, ' ').trim().slice(0, 30), t: Math.round(parseFloat(x.state) * 10) / 10 }))
-      .sort((a, b) => a.n.localeCompare(b.n, 'ru')).slice(0, 16);
+    let rows = null;
+    try {
+      const t = await fetch(c.url + '/api/template', { method: 'POST', headers: { Authorization: 'Bearer ' + c.tok, 'Content-Type': 'application/json' }, body: JSON.stringify({ template: HA_TPL }), cache: 'no-store' });
+      if (t.status === 401) { haErr = 'Home Assistant не принял токен'; return; }
+      if (t.ok) { const v = JSON.parse(await t.text()); if (Array.isArray(v)) rows = v; }
+    } catch (e) { rows = null; }
+    if (!rows) {
+      const r = await fetch(c.url + '/api/states', { headers: { Authorization: 'Bearer ' + c.tok }, cache: 'no-store' });
+      if (r.status === 401) { haErr = 'Home Assistant не принял токен'; return; }
+      if (!r.ok) { haErr = 'Home Assistant ответил ' + r.status; return; }
+      const all = await r.json();
+      rows = (Array.isArray(all) ? all : []).filter((x) => x && /^sensor\./.test(x.entity_id) && x.attributes && x.attributes.device_class === 'temperature')
+        .map((x) => ({ e: x.entity_id, n: x.attributes.friendly_name, s: x.state }));
+    }
+    haLast = haGroup(rows);
     haErr = haLast.length ? '' : 'датчиков температуры не нашлось';
     sendTemps();
   } catch (e) { haErr = 'нет связи (проверьте адрес и разрешение для этой страницы в настройках Home Assistant)'; }
@@ -345,7 +378,7 @@ async function pullTemps() {
 function haStatus() {
   const c = haConf();
   $('#haurl').value = c.url; $('#hatok').value = ''; $('#hatok').placeholder = c.tok ? 'Токен сохранён (введите новый, чтобы заменить)' : 'Долгосрочный токен доступа';
-  $('#hast').textContent = !c.url || !c.tok ? 'Не настроено' : haErr ? 'Ошибка: ' + haErr : 'Работает: ' + haLast.length + ' датч.';
+  $('#hast').textContent = !c.url || !c.tok ? 'Не настроено' : haErr ? 'Ошибка: ' + haErr : 'Работает. ' + haInfo;
 }
 $('#hasave').onclick = async () => {
   const u = $('#haurl').value.trim(), t = $('#hatok').value.trim();
@@ -366,7 +399,7 @@ function openSet() { $('#set').hidden = false; drawList(); drawReview(); status(
 $('#close').onclick = () => { capturing = null; $('#set').hidden = true; pv.srcObject = null; $('#live').textContent = ''; status(); };
 
 /* обёртка сама обновляется, когда на GitHub выходит новая версия (проверка раз в 30 минут) */
-const WRAP_VER = '6';
+const WRAP_VER = "7";
 setInterval(() => {
   if (capturing || !$('#set').hidden) return;
   fetch('./version.txt', { cache: 'no-store' }).then((r) => r.ok ? r.text() : WRAP_VER)
