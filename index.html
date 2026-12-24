@@ -561,7 +561,7 @@ async function vacRead(all, c) {
   vacDayInfo.extra = vacExtra(rel); vacDayInfo.relN = rel.length;
   const marks = ['sun.sun'].concat(all.filter((x) => x && /^sensor\./.test(x.entity_id) && x.attributes && x.attributes.device_class === 'temperature').slice(0, 6).map((x) => x.entity_id));
   vacHistory(c, v.entity_id, vacDayInfo.extra.faultId, marks);
-  vacLast = { e: v.entity_id, n: String(a.friendly_name || 'Пылесос').slice(0, 40), s: v.state, st: VAC_STATE[v.state] || v.state, bat: bat >= 0 ? bat : null, rooms, seg: !!svc, wb: vacMqtt, day: vacDay() };
+  vacLast = { e: v.entity_id, n: String(a.friendly_name || 'Пылесос').slice(0, 40), s: v.state, st: VAC_STATE[v.state] || v.state, bat: bat >= 0 ? bat : null, rooms, seg: !!svc, wb: vacMqtt, day: vacDay(), log: vacCtlLog(all) };
   vacInfo = 'Связанных датчиков пылесоса: ' + rel.length + (vacDayInfo.extra.faultId ? ' (есть датчик ошибок)' : '') + '. ' + 'Пылесос: ' + vacLast.n + ', ' + vacLast.st + (vacMqtt ? ', комнаты через кнопки Wiren Board' : svc ? ', уборка по комнатам через ' + svc + (rooms.length ? ' (' + rooms.length + ' комн. из HA)' : ' (комнаты из списка экрана)') : ', уборка по комнатам в HA не найдена') + '.';
   sendVac();
 }
@@ -595,6 +595,29 @@ function vacLogAdd(ids) {
   log.push({ d: day, t: Date.now(), ids: (ids || []).map(String).slice(0, 20) });
   localStorage.setItem(VAC_LOG, JSON.stringify(log.slice(-20)));
   vacHistAt = 0;
+}
+/* ночью компьютер с HA спит, а пылесос не убирается: разрыв до 7:00 не считаем. Если ночной разрыв тянется
+   за 7:00, остаётся его дневная часть, когда она не короче 30 минут (то есть ПК проснулся позже 7:30) */
+function vacDayGaps(gaps, mid) {
+  const from = mid + 7 * 3600000, out = [];
+  gaps.forEach((g) => {
+    const a = Math.max(g[0], from), b = g[1];
+    if (b - a >= (g[0] < from ? 30 : 0) * 60000 && b > a) out.push([a, b]);
+  });
+  return out;
+}
+/* журнал контроллера Wiren Board (vacuum_log.js) — датчик в HA, найденный по атрибуту vl; годится, если он за сегодня
+   и обновлялся не позже 20 минут назад */
+function vacCtlLog(all) {
+  const x = all.find((s) => s && /^sensor\./.test(s.entity_id) && s.attributes && s.attributes.vl === 1);
+  if (!x) return null;
+  const a = x.attributes, d = new Date(), key = d.getFullYear() + '-' + String(d.getMonth() + 1).padStart(2, '0') + '-' + String(d.getDate()).padStart(2, '0');
+  if (a.date !== key || !(Date.now() - (a.upd || 0) < 20 * 60000)) return null;
+  const run = (r) => r && typeof r.from === 'number' ? { from: r.from, to: r.to, min: +r.min || 0, area: +r.area || 0, rooms: Array.isArray(r.rooms) ? r.rooms.slice(0, 12).map(String) : [], src: String(r.src || ''), end: String(r.end || ''), susp: r.susp || 0, where: String(r.where || ''), err: r.err || 0, cont: !!r.cont } : null;
+  const mid = new Date(); mid.setHours(0, 0, 0, 0);
+  return { at: a.at || 0, runs: (a.runs || []).map(run).filter(Boolean).slice(-10), cur: run(a.cur),
+    missed: (a.missed || []).slice(0, 6).map((m) => ({ time: String(m.time || ''), rooms: Array.isArray(m.rooms) ? m.rooms.map(String) : [], nodata: !!m.nodata })),
+    errors: (a.errors || []).slice(-5).map((e) => ({ t: e.t, code: e.code })), gaps: vacDayGaps(a.gaps || [], mid.getTime()) };
 }
 function vacDay() {
   const day = new Date().toDateString();
@@ -644,7 +667,7 @@ async function vacHistory(c, eid, faultId, marks) {
     gaps.sort((a, b) => a[0] - b[0]);
     const mg = [];
     gaps.forEach((g) => { const l = mg[mg.length - 1]; if (l && g[0] <= l[1] + 60000) l[1] = Math.max(l[1], g[1]); else mg.push(g.slice()); });
-    vacDayInfo.gaps = mg.slice(0, 8);
+    vacDayInfo.gaps = vacDayGaps(mg, mid).slice(0, 8);
     vacDayInfo.ok = true; vacDayInfo.err = ''; vacDayInfo.at = Date.now();
     vacDayInfo.runs = runs.filter((x) => x.to - x.from >= 60000 || x.end === 'now').slice(-10);
     vacDayInfo.faults = faults.slice(-5);
@@ -695,7 +718,7 @@ function openSet() { $('#set').hidden = false; drawList(); drawReview(); status(
 $('#close').onclick = () => { capturing = null; $('#set').hidden = true; pv.srcObject = null; $('#live').textContent = ''; status(); };
 
 /* обёртка сама обновляется, когда на GitHub выходит новая версия (проверка раз в 5 минут) */
-const WRAP_VER = "18";
+const WRAP_VER = "19";
 setInterval(() => {
   if (capturing || !$('#set').hidden) return;
   fetch('./version.txt', { cache: 'no-store' }).then((r) => r.ok ? r.text() : WRAP_VER)
