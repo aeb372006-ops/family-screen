@@ -559,7 +559,8 @@ async function vacRead(all, c) {
   }
   const svc = await vacServices(c), rooms = vacRooms(a), rel = vacRelated(all, v.entity_id);
   vacDayInfo.extra = vacExtra(rel); vacDayInfo.relN = rel.length;
-  vacHistory(c, v.entity_id, vacDayInfo.extra.faultId);
+  const marks = ['sun.sun'].concat(all.filter((x) => x && /^sensor\./.test(x.entity_id) && x.attributes && x.attributes.device_class === 'temperature').slice(0, 6).map((x) => x.entity_id));
+  vacHistory(c, v.entity_id, vacDayInfo.extra.faultId, marks);
   vacLast = { e: v.entity_id, n: String(a.friendly_name || 'Пылесос').slice(0, 40), s: v.state, st: VAC_STATE[v.state] || v.state, bat: bat >= 0 ? bat : null, rooms, seg: !!svc, wb: vacMqtt, day: vacDay() };
   vacInfo = 'Связанных датчиков пылесоса: ' + rel.length + (vacDayInfo.extra.faultId ? ' (есть датчик ошибок)' : '') + '. ' + 'Пылесос: ' + vacLast.n + ', ' + vacLast.st + (vacMqtt ? ', комнаты через кнопки Wiren Board' : svc ? ', уборка по комнатам через ' + svc + (rooms.length ? ' (' + rooms.length + ' комн. из HA)' : ' (комнаты из списка экрана)') : ', уборка по комнатам в HA не найдена') + '.';
   sendVac();
@@ -597,19 +598,27 @@ function vacLogAdd(ids) {
 }
 function vacDay() {
   const day = new Date().toDateString();
-  return { ok: vacDayInfo.ok, at: vacDayInfo.at, runs: vacDayInfo.runs, fault: vacDayInfo.extra.fault || '', area: vacDayInfo.extra.area || '', time: vacDayInfo.extra.time || '', room: vacDayInfo.extra.room || '', faults: vacDayInfo.faults || [], screen: vacLogGet().filter((x) => x && x.d === day).map((x) => ({ t: x.t, ids: x.ids })) };
+  return { ok: vacDayInfo.ok, at: vacDayInfo.at, runs: vacDayInfo.runs, gaps: vacDayInfo.gaps || [], fault: vacDayInfo.extra.fault || '', area: vacDayInfo.extra.area || '', time: vacDayInfo.extra.time || '', room: vacDayInfo.extra.room || '', faults: vacDayInfo.faults || [], screen: vacLogGet().filter((x) => x && x.d === day).map((x) => ({ t: x.t, ids: x.ids })) };
 }
-async function vacHistory(c, eid, faultId) {
+async function vacHistory(c, eid, faultId, marks) {
   if (vacHistAt && Date.now() - vacHistAt < 10 * 60000) return;
   vacHistAt = Date.now();
   const m = new Date(); m.setHours(0, 0, 0, 0);
   try {
-    const r = await haFetch(c.url + '/api/history/period/' + encodeURIComponent(m.toISOString()) + '?filter_entity_id=' + encodeURIComponent(eid + (faultId ? ',' + faultId : '')) + '&minimal_response&no_attributes', c.tok, 20000);
+    const r = await haFetch(c.url + '/api/history/period/' + encodeURIComponent(m.toISOString()) + '?filter_entity_id=' + encodeURIComponent([eid].concat(faultId ? [faultId] : [], marks || []).join(',')) + '&no_attributes&significant_changes_only=0', c.tok, 20000);
     if (!r.ok) { vacDayInfo.ok = false; vacDayInfo.err = 'история: ' + r.status; return; }
-    const lists = await r.json(), runs = [], faults = [];
+    const lists = await r.json(), runs = [], faults = [], stamps = [], gaps = [], mid = m.getTime(), GAP = 45 * 60000;
     (Array.isArray(lists) ? lists : []).forEach((arr) => {
       if (!Array.isArray(arr) || !arr.length) return;
       const id = arr[0].entity_id || '';
+      let off = 0;
+      arr.forEach((x) => {
+        const t = Math.max(mid, Date.parse(x.last_updated || x.last_changed) || 0);
+        if (!(t > 0)) return;
+        if (x.state === 'unavailable' || x.state === 'unknown') { if (id === eid && !off) off = t; }
+        else { stamps.push(t); if (off) { gaps.push([off, t]); off = 0; } }
+      });
+      if (off) gaps.push([off, Date.now()]);
       if (id === eid) {
         let cur = null;
         arr.forEach((x) => {
@@ -628,6 +637,14 @@ async function vacHistory(c, eid, faultId) {
         arr.forEach((x) => { const st = String(x.state || ''); if (st && !/^(unknown|unavailable|none|no_error|no error|нет|0|ok|normal)$/i.test(st)) { const t = Date.parse(x.last_changed); if (t > 0) faults.push({ t, s: st.slice(0, 60) }); } });
       }
     });
+    stamps.sort((a, b) => a - b);
+    let prev = mid;
+    stamps.forEach((t) => { if (t - prev > GAP) gaps.push([prev, t]); if (t > prev) prev = t; });
+    if (!stamps.length || Date.now() - prev > GAP) gaps.push([prev, Date.now()]);
+    gaps.sort((a, b) => a[0] - b[0]);
+    const mg = [];
+    gaps.forEach((g) => { const l = mg[mg.length - 1]; if (l && g[0] <= l[1] + 60000) l[1] = Math.max(l[1], g[1]); else mg.push(g.slice()); });
+    vacDayInfo.gaps = mg.slice(0, 8);
     vacDayInfo.ok = true; vacDayInfo.err = ''; vacDayInfo.at = Date.now();
     vacDayInfo.runs = runs.filter((x) => x.to - x.from >= 60000 || x.end === 'now').slice(-10);
     vacDayInfo.faults = faults.slice(-5);
@@ -678,7 +695,7 @@ function openSet() { $('#set').hidden = false; drawList(); drawReview(); status(
 $('#close').onclick = () => { capturing = null; $('#set').hidden = true; pv.srcObject = null; $('#live').textContent = ''; status(); };
 
 /* обёртка сама обновляется, когда на GitHub выходит новая версия (проверка раз в 5 минут) */
-const WRAP_VER = "16";
+const WRAP_VER = "17";
 setInterval(() => {
   if (capturing || !$('#set').hidden) return;
   fetch('./version.txt', { cache: 'no-store' }).then((r) => r.ok ? r.text() : WRAP_VER)
