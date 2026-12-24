@@ -561,7 +561,7 @@ async function vacRead(all, c) {
   const marks = ['sun.sun'].concat(all.filter((x) => x && /^sensor\./.test(x.entity_id) && x.attributes && x.attributes.device_class === 'temperature').slice(0, 6).map((x) => x.entity_id));
   vacHistory(c, v.entity_id, vacDayInfo.extra.faultId, marks);
   vacLast = { e: v.entity_id, n: String(a.friendly_name || 'Пылесос').slice(0, 40), s: v.state, st: VAC_STATE[v.state] || v.state, bat: bat >= 0 ? bat : null, rooms, seg: !!svc, wb: vacMqtt, day: vacDay(), log: null };
-  vacCtlRaw = vacCtlLog(all); vacLast.log = vacMerge(vacCtlRaw, vacLast.day);
+  vacCtlRaw = vacCtlLog(all); vacLast.log = vacNormLearn(vacMerge(vacCtlRaw, vacLast.day));
   vacInfo = 'Связанных датчиков пылесоса: ' + rel.length + (vacDayInfo.extra.faultId ? ' (есть датчик ошибок)' : '') + '. ' + 'Пылесос: ' + vacLast.n + ', ' + vacLast.st + (vacMqtt ? ', комнаты через кнопки Wiren Board' : svc ? ', уборка по комнатам через ' + svc + (rooms.length ? ' (' + rooms.length + ' комн. из HA)' : ' (комнаты из списка экрана)') : ', уборка по комнатам в HA не найдена') + '.';
   sendVac();
 }
@@ -625,6 +625,27 @@ function vacCtlLog(all) {
    с её настоящего начала (одна уборка, не две), пропуск расписания «нет данных» заменяем ответом истории HA.
    «Нет данных» остаётся только там, где нет ни журнала, ни истории HA. */
 let vacCtlRaw = null;
+/* сколько м² пылесос обычно убирает по каждому пункту расписания: площади завершённых уборок по расписанию,
+   по ключу «список комнат» (время не входит — расписание можно сдвинуть). Хранится только на этом iPad,
+   до 10 последних на пункт; экран сравнивает с ними, срывы отсекает медианой */
+const VAC_NORM = 'fsVacNorm';
+function vacNormLearn(L) {
+  if (!L) return L;
+  let db = {}; try { db = JSON.parse(localStorage.getItem(VAC_NORM) || '{}') || {}; } catch (e) { db = {}; }
+  let ch = false;
+  L.runs.forEach((r) => {
+    if (r.src !== 'schedule' || !(r.area > 0) || !r.end || !r.rooms.length) return;
+    const k = r.rooms.join(', '), list = db[k] = Array.isArray(db[k]) ? db[k] : [];
+    if (list.some((x) => Math.abs(x.t - r.from) < 30 * 60000)) return;
+    list.push({ t: r.from, a: Math.round(r.area * 10) / 10 }); list.sort((a, b) => a.t - b.t);
+    if (list.length > 10) list.splice(0, list.length - 10);
+    ch = true;
+  });
+  if (ch) { try { localStorage.setItem(VAC_NORM, JSON.stringify(db)); } catch (e) {} }
+  const norm = {};
+  Object.keys(db).slice(0, 12).forEach((k) => { norm[k] = db[k].map((x) => ({ t: x.t, a: x.a })); });
+  return Object.assign({}, L, { norm });
+}
 function vacMerge(L, d) {
   if (!L) return null;
   if (!d || !d.ok) return L;
@@ -709,7 +730,7 @@ async function vacHistory(c, eid, faultId, marks) {
     vacDayInfo.ok = true; vacDayInfo.err = ''; vacDayInfo.at = Date.now();
     vacDayInfo.runs = runs.filter((x) => x.to - x.from >= 60000 || x.end === 'now').slice(-10);
     vacDayInfo.faults = faults.slice(-5);
-    if (vacLast) { vacLast.day = vacDay(); vacLast.log = vacMerge(vacCtlRaw, vacLast.day); sendVac(); }
+    if (vacLast) { vacLast.day = vacDay(); vacLast.log = vacNormLearn(vacMerge(vacCtlRaw, vacLast.day)); sendVac(); }
   } catch (e) { vacDayInfo.ok = false; vacDayInfo.err = 'история не загрузилась'; }
 }
 async function vacCmd(d) {
@@ -756,7 +777,7 @@ function openSet() { $('#set').hidden = false; drawList(); drawReview(); status(
 $('#close').onclick = () => { capturing = null; $('#set').hidden = true; pv.srcObject = null; $('#live').textContent = ''; status(); };
 
 /* обёртка сама обновляется, когда на GitHub выходит новая версия (проверка раз в 5 минут) */
-const WRAP_VER = "21";
+const WRAP_VER = "22";
 setInterval(() => {
   if (capturing || !$('#set').hidden) return;
   fetch('./version.txt', { cache: 'no-store' }).then((r) => r.ok ? r.text() : WRAP_VER)
