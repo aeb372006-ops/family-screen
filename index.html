@@ -557,10 +557,82 @@ async function vacRead(all, c) {
     const base = v.entity_id.slice(7), b = all.find((x) => x && x.entity_id && x.entity_id.indexOf('sensor.' + base) === 0 && x.attributes && x.attributes.device_class === 'battery');
     bat = b ? parseInt(b.state, 10) : NaN;
   }
-  const svc = await vacServices(c), rooms = vacRooms(a);
-  vacLast = { e: v.entity_id, n: String(a.friendly_name || 'Пылесос').slice(0, 40), s: v.state, st: VAC_STATE[v.state] || v.state, bat: bat >= 0 ? bat : null, rooms, seg: !!svc, wb: vacMqtt };
-  vacInfo = 'Пылесос: ' + vacLast.n + ', ' + vacLast.st + (vacMqtt ? ', комнаты через кнопки Wiren Board' : svc ? ', уборка по комнатам через ' + svc + (rooms.length ? ' (' + rooms.length + ' комн. из HA)' : ' (комнаты из списка экрана)') : ', уборка по комнатам в HA не найдена') + '.';
+  const svc = await vacServices(c), rooms = vacRooms(a), rel = vacRelated(all, v.entity_id);
+  vacDayInfo.extra = vacExtra(rel); vacDayInfo.relN = rel.length;
+  vacHistory(c, v.entity_id, vacDayInfo.extra.faultId);
+  vacLast = { e: v.entity_id, n: String(a.friendly_name || 'Пылесос').slice(0, 40), s: v.state, st: VAC_STATE[v.state] || v.state, bat: bat >= 0 ? bat : null, rooms, seg: !!svc, wb: vacMqtt, day: vacDay() };
+  vacInfo = 'Связанных датчиков пылесоса: ' + rel.length + (vacDayInfo.extra.faultId ? ' (есть датчик ошибок)' : '') + '. ' + 'Пылесос: ' + vacLast.n + ', ' + vacLast.st + (vacMqtt ? ', комнаты через кнопки Wiren Board' : svc ? ', уборка по комнатам через ' + svc + (rooms.length ? ' (' + rooms.length + ' комн. из HA)' : ' (комнаты из списка экрана)') : ', уборка по комнатам в HA не найдена') + '.';
   sendVac();
+}
+/* что пылесос делал сегодня: история состояний HA с полуночи (видно и уборки, пока iPad спал),
+   связанные датчики того же устройства (ошибка, площадь, время) и комнаты, которые запускали с экрана */
+let vacDayInfo = { ok: false, at: 0, runs: [], extra: {}, relN: 0 }, vacHistAt = 0;
+const VAC_LOG = 'fsVacLog';
+function vacRelated(all, eid) {
+  const parts = eid.slice(7).split('_');
+  for (let n = parts.length; n >= 2; n--) {
+    const pre = parts.slice(0, n).join('_');
+    const rel = all.filter((x) => x && /^(sensor|binary_sensor|event)\./.test(x.entity_id) && x.entity_id.split('.')[1].indexOf(pre) === 0);
+    if (rel.length >= 2) return rel.slice(0, 60);
+  }
+  return [];
+}
+function vacExtra(rel) {
+  const out = {}, ok = (x) => x.state !== 'unknown' && x.state !== 'unavailable' && x.state !== '';
+  rel.forEach((x) => {
+    const at = x.attributes || {}, nm = String(at.friendly_name || x.entity_id), key = (x.entity_id + ' ' + nm).toLowerCase(), u = String(at.unit_of_measurement || '');
+    if (!out.faultId && /fault|error|ошиб|неисправ/.test(key)) { out.faultId = x.entity_id; if (ok(x) && !/^(none|no_error|no error|нет|0|ok|normal)$/i.test(String(x.state))) out.fault = String(x.state).slice(0, 60); }
+    else if (!out.area && (/m²|m2/.test(u) || /area|площад/.test(key)) && ok(x)) out.area = String(Math.round(parseFloat(x.state) * 10) / 10) + ' м²';
+    else if (!out.time && /clean.*time|time.*clean|duration|время уборки|длительн/.test(key) && ok(x)) out.time = x.state + (u ? ' ' + u : '');
+    else if (!out.room && /room|segment|комнат/.test(key) && ok(x) && !/^\d+$/.test(x.state)) out.room = String(x.state).slice(0, 40);
+  });
+  return out;
+}
+function vacLogGet() { try { return JSON.parse(localStorage.getItem(VAC_LOG) || '[]') || []; } catch (e) { return []; } }
+function vacLogAdd(ids) {
+  const day = new Date().toDateString(), log = vacLogGet().filter((x) => x && x.d === day);
+  log.push({ d: day, t: Date.now(), ids: (ids || []).map(String).slice(0, 20) });
+  localStorage.setItem(VAC_LOG, JSON.stringify(log.slice(-20)));
+  vacHistAt = 0;
+}
+function vacDay() {
+  const day = new Date().toDateString();
+  return { ok: vacDayInfo.ok, at: vacDayInfo.at, runs: vacDayInfo.runs, fault: vacDayInfo.extra.fault || '', area: vacDayInfo.extra.area || '', time: vacDayInfo.extra.time || '', room: vacDayInfo.extra.room || '', faults: vacDayInfo.faults || [], screen: vacLogGet().filter((x) => x && x.d === day).map((x) => ({ t: x.t, ids: x.ids })) };
+}
+async function vacHistory(c, eid, faultId) {
+  if (vacHistAt && Date.now() - vacHistAt < 10 * 60000) return;
+  vacHistAt = Date.now();
+  const m = new Date(); m.setHours(0, 0, 0, 0);
+  try {
+    const r = await haFetch(c.url + '/api/history/period/' + encodeURIComponent(m.toISOString()) + '?filter_entity_id=' + encodeURIComponent(eid + (faultId ? ',' + faultId : '')) + '&minimal_response&no_attributes', c.tok, 20000);
+    if (!r.ok) { vacDayInfo.ok = false; vacDayInfo.err = 'история: ' + r.status; return; }
+    const lists = await r.json(), runs = [], faults = [];
+    (Array.isArray(lists) ? lists : []).forEach((arr) => {
+      if (!Array.isArray(arr) || !arr.length) return;
+      const id = arr[0].entity_id || '';
+      if (id === eid) {
+        let cur = null;
+        arr.forEach((x) => {
+          const t = Date.parse(x.last_changed || x.last_updated), st = x.state;
+          if (!(t > 0)) return;
+          if (st === 'cleaning') { if (!cur) { const prev = runs[runs.length - 1]; if (prev && t - prev.to < 10 * 60000 && prev.end !== 'error') { cur = runs.pop(); cur.end = ''; } else cur = { from: Math.max(t, m.getTime()), to: t, end: '' }; } }
+          else if (cur) { cur.to = t; cur.end = st; runs.push(cur); cur = null; }
+          else if (runs.length && t - runs[runs.length - 1].to < 60 * 60000) {
+            const last = runs[runs.length - 1];
+            if (st === 'error') { if (!last.errAt) last.errAt = t; last.end = 'error'; }
+            else if (st === 'docked' && /^(returning|idle|paused)$/.test(last.end)) last.end = 'docked';
+          }
+        });
+        if (cur) { cur.to = Date.now(); cur.end = 'now'; runs.push(cur); }
+      } else {
+        arr.forEach((x) => { const st = String(x.state || ''); if (st && !/^(unknown|unavailable|none|no_error|no error|нет|0|ok|normal)$/i.test(st)) { const t = Date.parse(x.last_changed); if (t > 0) faults.push({ t, s: st.slice(0, 60) }); } });
+      }
+    });
+    vacDayInfo.ok = true; vacDayInfo.err = ''; vacDayInfo.at = Date.now();
+    vacDayInfo.runs = runs.filter((x) => x.to - x.from >= 60000 || x.end === 'now').slice(-10);
+    vacDayInfo.faults = faults.slice(-5);
+    if (vacLast) { vacLast.day = vacDay(); sendVac(); }
+  } catch (e) { vacDayInfo.ok = false; vacDayInfo.err = 'история не загрузилась'; }
 }
 async function vacCmd(d) {
   const c = haConf(), say = (ok, msg) => { if (inner) { try { inner.postMessage({ fs: 'vacRes', ok, msg }, innerOrigin); } catch (e) {} } };
@@ -592,6 +664,7 @@ async function vacCmd(d) {
     clearTimeout(to);
     if (!r.ok) { say(false, 'Home Assistant ответил ' + r.status); return; }
     const k = d.cmd === 'wb' ? d.id : d.cmd;
+    if (d.cmd === 'wb' || d.cmd === 'wbMulti' || d.cmd === 'start' || d.cmd === 'rooms') vacLogAdd(d.cmd === 'wbMulti' ? d.ids : d.cmd === 'wb' ? [d.id] : d.cmd === 'rooms' ? d.ids : ['all']);
     say(true, k === 'dock' ? 'Отправил на базу' : k === 'pause' ? 'Пауза' : k === 'stop' ? 'Остановил' : 'Уборка запущена');
   } catch (e) { say(false, 'Нет связи с Home Assistant'); }
   setTimeout(pullTemps, 4000); setTimeout(pullTemps, 15000);
@@ -605,7 +678,7 @@ function openSet() { $('#set').hidden = false; drawList(); drawReview(); status(
 $('#close').onclick = () => { capturing = null; $('#set').hidden = true; pv.srcObject = null; $('#live').textContent = ''; status(); };
 
 /* обёртка сама обновляется, когда на GitHub выходит новая версия (проверка раз в 5 минут) */
-const WRAP_VER = "15";
+const WRAP_VER = "16";
 setInterval(() => {
   if (capturing || !$('#set').hidden) return;
   fetch('./version.txt', { cache: 'no-store' }).then((r) => r.ok ? r.text() : WRAP_VER)
