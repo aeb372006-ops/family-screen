@@ -566,7 +566,12 @@ async function vacCmd(d) {
   const c = haConf(), say = (ok, msg) => { if (inner) { try { inner.postMessage({ fs: 'vacRes', ok, msg }, innerOrigin); } catch (e) {} } };
   if (!vacLast || !c.url || !c.tok) { say(false, 'Пылесос не подключён'); return; }
   let path = '', body = { entity_id: vacLast.e };
-  if (d.cmd === 'wb') {
+  if (d.cmd === 'wbMulti') {
+    const ids = (Array.isArray(d.ids) ? d.ids : []).map(String).filter((x, i, a) => WB_VAC.indexOf(x) >= 0 && WB_VAC.indexOf(x) < 10 && a.indexOf(x) === i);
+    if (ids.length < 2) { say(false, 'Выберите хотя бы две комнаты'); return; }
+    if (!vacMqtt) { say(false, 'В Home Assistant нет MQTT'); return; }
+    path = 'mqtt/publish'; body = { topic: '/devices/vacuum/controls/multi/on', payload: ids.join(',') };
+  } else if (d.cmd === 'wb') {
     const id = String(d.id || '');
     if (WB_VAC.indexOf(id) < 0) { say(false, 'Нет такой кнопки'); return; }
     if (!vacMqtt) { say(false, 'В Home Assistant нет MQTT'); return; }
@@ -600,7 +605,7 @@ function openSet() { $('#set').hidden = false; drawList(); drawReview(); status(
 $('#close').onclick = () => { capturing = null; $('#set').hidden = true; pv.srcObject = null; $('#live').textContent = ''; status(); };
 
 /* обёртка сама обновляется, когда на GitHub выходит новая версия (проверка раз в 5 минут) */
-const WRAP_VER = "14";
+const WRAP_VER = "15";
 setInterval(() => {
   if (capturing || !$('#set').hidden) return;
   fetch('./version.txt', { cache: 'no-store' }).then((r) => r.ok ? r.text() : WRAP_VER)
