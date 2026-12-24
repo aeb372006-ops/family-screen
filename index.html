@@ -624,7 +624,7 @@ async function vacHistory(c, eid, faultId, marks) {
         arr.forEach((x) => {
           const t = Date.parse(x.last_changed || x.last_updated), st = x.state;
           if (!(t > 0)) return;
-          if (st === 'cleaning') { if (!cur) { const prev = runs[runs.length - 1]; if (prev && t - prev.to < 10 * 60000 && prev.end !== 'error') { cur = runs.pop(); cur.end = ''; } else cur = { from: Math.max(t, m.getTime()), to: t, end: '' }; } }
+          if (st === 'cleaning') { if (!cur) { const prev = runs[runs.length - 1]; if (prev && t - prev.to < 30 * 60000 && prev.end !== 'error' && !vacLogGet().some((q) => q && q.t > prev.to - 60000 && q.t <= t)) { cur = runs.pop(); cur.end = ''; } else cur = { from: Math.max(t, m.getTime()), to: t, end: '' }; } }
           else if (cur) { cur.to = t; cur.end = st; runs.push(cur); cur = null; }
           else if (runs.length && t - runs[runs.length - 1].to < 60 * 60000) {
             const last = runs[runs.length - 1];
@@ -695,7 +695,7 @@ function openSet() { $('#set').hidden = false; drawList(); drawReview(); status(
 $('#close').onclick = () => { capturing = null; $('#set').hidden = true; pv.srcObject = null; $('#live').textContent = ''; status(); };
 
 /* обёртка сама обновляется, когда на GitHub выходит новая версия (проверка раз в 5 минут) */
-const WRAP_VER = "17";
+const WRAP_VER = "18";
 setInterval(() => {
   if (capturing || !$('#set').hidden) return;
   fetch('./version.txt', { cache: 'no-store' }).then((r) => r.ok ? r.text() : WRAP_VER)
