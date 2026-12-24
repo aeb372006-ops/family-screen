@@ -3,7 +3,6 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
-<meta name="apple-mobile-web-app-capable" content="yes">
 <meta name="robots" content="noindex, nofollow">
 <title>Семейный экран</title>
 <style>
@@ -757,7 +756,7 @@ function openSet() { $('#set').hidden = false; drawList(); drawReview(); status(
 $('#close').onclick = () => { capturing = null; $('#set').hidden = true; pv.srcObject = null; $('#live').textContent = ''; status(); };
 
 /* обёртка сама обновляется, когда на GitHub выходит новая версия (проверка раз в 5 минут) */
-const WRAP_VER = "20";
+const WRAP_VER = "21";
 setInterval(() => {
   if (capturing || !$('#set').hidden) return;
   fetch('./version.txt', { cache: 'no-store' }).then((r) => r.ok ? r.text() : WRAP_VER)
