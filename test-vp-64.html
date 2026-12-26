@@ -387,5 +387,5 @@ $("#vprh").textContent="Выберите комнаты (можно нескол
 $("#vprm").innerHTML='<div class="vsh" style="grid-column:1/-1">Комната</div>'+tiles(R)+'<div class="vsh" style="grid-column:1/-1">Несколько комнат сразу</div>'+tiles(G)+'<div class="vsh" style="grid-column:1/-1">Зоны в гостиной</div>'+tiles(Z);
 $("#vpgo").disabled=!sel.length;$("#vpgo").textContent=sel.length?"Убрать выбранные ("+sel.length+")":"Убрать выбранное";$("#vppa").textContent="⏹ Стоп";}
 $("#vprm").addEventListener("click",function(e){var b=e.target.closest("button[data-wb]");if(!b)return;var k=b.getAttribute("data-wb"),i=sel.indexOf(k);if(i>=0)sel.splice(i,1);else sel.push(k);draw();});
-draw();setInterval(draw,3000);
+draw();setInterval(draw,15000);
 </script></body></html>
